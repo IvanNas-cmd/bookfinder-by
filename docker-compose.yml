@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bookfinder}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bookfinder}
+      POSTGRES_DB: ${POSTGRES_DB:-bookfinder}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bookfinder} -d ${POSTGRES_DB:-bookfinder}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bot:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in .env}
+      DATABASE_URL: postgres://${POSTGRES_USER:-bookfinder}:${POSTGRES_PASSWORD:-bookfinder}@postgres:5432/${POSTGRES_DB:-bookfinder}?sslmode=disable
+      HEALTH_ADDR: ":8080"
+      SEARCH_TIMEOUT: ${SEARCH_TIMEOUT:-12s}
+      CACHE_TTL: ${CACHE_TTL:-30m}
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:
