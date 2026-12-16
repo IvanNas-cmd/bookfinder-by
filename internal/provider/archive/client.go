@@ -32,7 +32,7 @@ func NewClient(httpClient *http.Client) *Client {
 		baseURL:     "https://archive.org",
 		httpClient:  httpClient,
 		maxResults:  3,
-		metaTimeout: 4 * time.Second,
+		metaTimeout: 3500 * time.Millisecond,
 	}
 }
 
@@ -42,18 +42,23 @@ func (c *Client) Name() string { return "archive.org" }
 type searchResponse struct {
 	Response struct {
 		Docs []struct {
-			Identifier string `json:"identifier"`
-			Title      string `json:"title"`
-			Creator    any    `json:"creator"`
-			Language   any    `json:"language"`
+			Identifier       string `json:"identifier"`
+			Title            string `json:"title"`
+			Creator          any    `json:"creator"`
+			Language         any    `json:"language"`
+			AccessRestricted any    `json:"access-restricted-item"`
 		} `json:"docs"`
 	} `json:"response"`
 }
 
 type metadataResponse struct {
+	Metadata struct {
+		AccessRestricted any `json:"access-restricted-item"`
+	} `json:"metadata"`
 	Files []struct {
-		Name   string `json:"name"`
-		Format string `json:"format"`
+		Name    string `json:"name"`
+		Format  string `json:"format"`
+		Private any    `json:"private"`
 	} `json:"files"`
 }
 
@@ -63,10 +68,10 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 	if sanitized == "" {
 		return nil, nil
 	}
-	q := fmt.Sprintf(`title:(%s) AND mediatype:texts`, sanitized)
+	q := fmt.Sprintf(`title:(%s) AND mediatype:texts AND NOT access-restricted-item:true AND NOT collection:newspapers AND NOT collection:newsstand`, sanitized)
 	u := fmt.Sprintf(
-		"%s/advancedsearch.php?q=%s&fl[]=identifier,title,creator,language&sort[]=downloads+desc&rows=%d&output=json",
-		c.baseURL, url.QueryEscape(q), 8,
+		"%s/advancedsearch.php?q=%s&fl[]=identifier,title,creator,language,access-restricted-item&sort[]=downloads+desc&rows=%d&output=json",
+		c.baseURL, url.QueryEscape(q), 12,
 	)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -100,6 +105,9 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 	}
 	var filtered []archiveDoc
 	for _, doc := range sr.Response.Docs {
+		if isTruthy(doc.AccessRestricted) {
+			continue
+		}
 		title := strings.TrimSpace(doc.Title)
 		author := stringifyField(doc.Creator)
 		if !isRelevantArchiveBook(query, title, author) {
@@ -125,28 +133,36 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 		wg.Add(1)
 		go func(idx int, d archiveDoc) {
 			defer wg.Done()
-			b := domain.DigitalBook{
+			mTimeout := c.metaTimeout
+			if mTimeout <= 0 {
+				mTimeout = 3500 * time.Millisecond
+			}
+			mCtx, cancel := context.WithTimeout(ctx, mTimeout)
+			pdfURL, epubURL, open := FetchOpenFiles(mCtx, c.httpClient, c.baseURL, d.id)
+			cancel()
+			if !open {
+				return
+			}
+			books[idx] = domain.DigitalBook{
 				Source:    "archive.org",
 				Title:     d.title,
 				Author:    d.author,
 				Language:  d.lang,
-				ReaderURL: fmt.Sprintf("%s/details/%s", c.baseURL, url.PathEscape(d.id)),
+				PDFURL:    pdfURL,
+				EPUBURL:   epubURL,
+				ReaderURL: fmt.Sprintf("%s/details/%s", strings.TrimRight(c.baseURL, "/"), url.PathEscape(d.id)),
 			}
-			mTimeout := c.metaTimeout
-			if mTimeout <= 0 {
-				mTimeout = 4 * time.Second
-			}
-			mCtx, cancel := context.WithTimeout(ctx, mTimeout)
-			pdfURL, epubURL := c.fetchDownloadFormats(mCtx, d.id)
-			cancel()
-			b.PDFURL = pdfURL
-			b.EPUBURL = epubURL
-			books[idx] = b
 		}(i, doc)
 	}
 	wg.Wait()
 
-	return books, nil
+	out := make([]domain.DigitalBook, 0, len(books))
+	for _, b := range books {
+		if b.PDFURL != "" || b.EPUBURL != "" {
+			out = append(out, b)
+		}
+	}
+	return out, nil
 }
 
 func sanitizeLuceneQuery(q string) string {
@@ -172,39 +188,80 @@ func isRelevantArchiveBook(query, title, author string) bool {
 		}
 	}
 	m := domain.ComputeMatch(query, title, author)
-	return m.IsRelevant() && m.TitleMatches >= 1
+	return m.IsRelevantStrict() && m.TitleMatches >= 1
 }
 
-func (c *Client) fetchDownloadFormats(ctx context.Context, identifier string) (pdfURL, epubURL string) {
-	u := fmt.Sprintf("%s/metadata/%s", c.baseURL, url.PathEscape(identifier))
+// FetchOpenFiles resolves public, non-DRM PDF/EPUB download URLs for an Internet Archive identifier.
+func FetchOpenFiles(ctx context.Context, httpClient *http.Client, baseURL, identifier string) (pdfURL, epubURL string, ok bool) {
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	base := strings.TrimRight(baseURL, "/")
+	if base == "" {
+		base = "https://archive.org"
+	}
+	u := fmt.Sprintf("%s/metadata/%s", base, url.PathEscape(identifier))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", ""
+		return "", "", false
 	}
 	req.Header.Set("User-Agent", storeutil.BotUserAgent)
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", ""
+		return "", "", false
 	}
 	defer storeutil.DrainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", ""
+		return "", "", false
 	}
 
 	var meta metadataResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&meta); err != nil {
-		return "", ""
+		return "", "", false
 	}
+	if isTruthy(meta.Metadata.AccessRestricted) {
+		return "", "", false
+	}
+
 	for _, f := range meta.Files {
-		low := strings.ToLower(f.Name)
-		if pdfURL == "" && strings.HasSuffix(low, ".pdf") && !strings.Contains(low, "_text.pdf") {
-			pdfURL = fmt.Sprintf("%s/download/%s/%s", c.baseURL, url.PathEscape(identifier), url.PathEscape(f.Name))
+		if isTruthy(f.Private) {
+			continue
 		}
-		if epubURL == "" && strings.HasSuffix(low, ".epub") {
-			epubURL = fmt.Sprintf("%s/download/%s/%s", c.baseURL, url.PathEscape(identifier), url.PathEscape(f.Name))
+		lowName := strings.ToLower(f.Name)
+		lowFmt := strings.ToLower(f.Format)
+		if strings.Contains(lowFmt, "encrypted") || strings.Contains(lowFmt, "lcp") || strings.Contains(lowFmt, "acs") ||
+			strings.HasSuffix(lowName, "_encrypted.pdf") || strings.HasSuffix(lowName, "_lcp.epub") {
+			continue
+		}
+		if pdfURL == "" && strings.HasSuffix(lowName, ".pdf") &&
+			!strings.Contains(lowName, "_text.pdf") && !strings.Contains(lowName, "_bw.pdf") {
+			pdfURL = fmt.Sprintf("%s/download/%s/%s", base, url.PathEscape(identifier), escapePathSegments(f.Name))
+		}
+		if epubURL == "" && strings.HasSuffix(lowName, ".epub") {
+			epubURL = fmt.Sprintf("%s/download/%s/%s", base, url.PathEscape(identifier), escapePathSegments(f.Name))
 		}
 	}
-	return pdfURL, epubURL
+	return pdfURL, epubURL, pdfURL != "" || epubURL != ""
+}
+
+func isTruthy(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		return s == "true" || s == "1" || s == "yes"
+	default:
+		return false
+	}
+}
+
+func escapePathSegments(name string) string {
+	parts := strings.Split(strings.TrimLeft(name, "/"), "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
 }
 
 func stringifyField(v any) string {

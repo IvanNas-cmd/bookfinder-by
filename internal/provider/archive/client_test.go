@@ -90,7 +90,7 @@ func TestClient_SanitizesLuceneQueryAndChecksHeadersAndErrors(t *testing.T) {
 	if !strings.Contains(seenUA, "BookFinderBY") {
 		t.Fatalf("expected BookFinderBY User-Agent, got %q", seenUA)
 	}
-	if seenQ != `title:(C++ primer) AND mediatype:texts` {
+	if seenQ != `title:(C++ primer) AND mediatype:texts AND NOT access-restricted-item:true AND NOT collection:newspapers AND NOT collection:newsstand` {
 		t.Fatalf("unexpected sanitized Lucene query: %q", seenQ)
 	}
 
@@ -110,5 +110,59 @@ func TestClient_SanitizesLuceneQueryAndChecksHeadersAndErrors(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error on HTTP %d", status)
 		}
+	}
+}
+
+func TestClient_SkipsRestrictedPrivateAndDRMFiles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/advancedsearch.php":
+			_, _ = w.Write([]byte(`{
+				"response": {
+					"docs": [
+						{"identifier": "restricted_doc", "title": "1984 Restricted", "access-restricted-item": "true"},
+						{"identifier": "private_drm_doc", "title": "1984 Borrow", "access-restricted-item": false},
+						{"identifier": "open_doc", "title": "1984 Open Edition", "creator": "George Orwell", "language": "eng"}
+					]
+				}
+			}`))
+		case "/metadata/private_drm_doc":
+			_, _ = w.Write([]byte(`{
+				"metadata": {"access-restricted-item": "false"},
+				"files": [
+					{"name": "secret.pdf", "format": "Text PDF", "private": "true"},
+					{"name": "book_encrypted.pdf", "format": "ACS Encrypted PDF"},
+					{"name": "book_lcp.epub", "format": "LCP Encrypted EPUB"}
+				]
+			}`))
+		case "/metadata/open_doc":
+			_, _ = w.Write([]byte(`{
+				"metadata": {"access-restricted-item": "false"},
+				"files": [
+					{"name": "subdir/book file.pdf", "format": "Text PDF"},
+					{"name": "book.epub", "format": "EPUB"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.Client())
+	c.baseURL = srv.URL
+
+	books, err := c.Search(context.Background(), "1984")
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if len(books) != 1 || books[0].Title != "1984 Open Edition" {
+		t.Fatalf("expected only open_doc returned, got %+v", books)
+	}
+	if !strings.HasSuffix(books[0].PDFURL, "/download/open_doc/subdir/book%20file.pdf") {
+		t.Fatalf("expected preserved subdirectory slash in PDFURL, got %q", books[0].PDFURL)
+	}
+	if !strings.HasSuffix(books[0].EPUBURL, "/download/open_doc/book.epub") {
+		t.Fatalf("expected EPUBURL, got %q", books[0].EPUBURL)
 	}
 }

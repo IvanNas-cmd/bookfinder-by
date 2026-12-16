@@ -696,7 +696,7 @@ const testConsoleHTML = `<!doctype html>
 
   <script>
     const srcName = { belkniga: 'Белкнига', bukvaeshka: 'Букваешка', officeton: 'Офистон Маркет', chitatel: 'Читатель.by' };
-    const digName = { 'wikisource.ru': 'Викитека', 'archive.org': 'Internet Archive', 'openlibrary': 'Open Library', 'gutendex': 'Project Gutenberg' };
+    const digName = { 'wikisource.ru': 'Викитека', 'wikisource.en': 'Викитека (EN)', 'archive.org': 'Internet Archive', 'openlibrary': 'Open Library', 'gutendex': 'Project Gutenberg', 'gutenberg': 'Project Gutenberg' };
     const langName = { en: 'Оригинал EN', bilingual: 'Билингва', ru: 'Русский' };
 
     const pinSVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>';
