@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	cacheOpTimeout   = 3 * time.Second
-	degradedCacheTTL = 2 * time.Minute
+	cacheOpTimeout           = 3 * time.Second
+	degradedCacheTTL         = 2 * time.Minute
+	defaultFallbackMinBudget = 4 * time.Second
 )
 
 // StoreProvider searches physical Belarusian bookstores.
@@ -38,12 +39,13 @@ type CacheRepository interface {
 
 // Finder coordinates concurrent fan-out search across all book providers with caching.
 type Finder struct {
-	stores   []StoreProvider
-	digitals []DigitalProvider
-	cache    CacheRepository
-	timeout  time.Duration
-	cacheTTL time.Duration
-	logger   *slog.Logger
+	stores            []StoreProvider
+	digitals          []DigitalProvider
+	cache             CacheRepository
+	timeout           time.Duration
+	cacheTTL          time.Duration
+	fallbackMinBudget time.Duration
+	logger            *slog.Logger
 
 	searchesTotal       atomic.Int64
 	cacheHitsTotal      atomic.Int64
@@ -80,12 +82,13 @@ func NewFinder(
 		logger = slog.Default()
 	}
 	return &Finder{
-		stores:   stores,
-		digitals: digitals,
-		cache:    cache,
-		timeout:  timeout,
-		cacheTTL: cacheTTL,
-		logger:   logger,
+		stores:            stores,
+		digitals:          digitals,
+		cache:             cache,
+		timeout:           timeout,
+		cacheTTL:          cacheTTL,
+		fallbackMinBudget: defaultFallbackMinBudget,
+		logger:            logger,
 	}
 }
 
@@ -123,23 +126,16 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 		storeFailures int
 	)
 
-	for _, sp := range f.stores {
-		wg.Add(1)
-		go func(p StoreProvider) {
-			defer wg.Done()
-			items, err := p.Search(searchCtx, query)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				f.providerErrorsTotal.Add(1)
-				f.logger.Warn("store provider failed", "provider", p.Name(), "err", err)
-				failed = append(failed, p.Name())
-				storeFailures++
-				return
-			}
-			offers = append(offers, items...)
-		}(sp)
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		stOffers, stFailed, stFailures := f.searchStores(searchCtx, query, true)
+		mu.Lock()
+		defer mu.Unlock()
+		offers = append(offers, stOffers...)
+		failed = append(failed, stFailed...)
+		storeFailures = stFailures
+	}()
 
 	for _, dp := range f.digitals {
 		wg.Add(1)
@@ -160,22 +156,41 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 
 	wg.Wait()
 
-	// Prioritize Minsk stores inside each offer so Minsk addresses always come first.
-	for i := range offers {
-		sort.SliceStable(offers[i].Stores, func(a, b int) bool {
-			if offers[i].Stores[a].InStock != offers[i].Stores[b].InStock {
-				return offers[i].Stores[a].InStock
+	sortOfferStoresMinskFirst(offers)
+	offers = filterAndSortOffers(query, offers, false)
+	digital = filterAndSortDigital(query, deduplicateDigital(digital))
+
+	// Budget-guarded fallback search if strict query yielded 0 bookstore offers.
+	fallbackUsed := ""
+	if len(offers) == 0 && len(f.stores) > 0 && storeFailures < len(f.stores) && searchCtx.Err() == nil {
+		minBudget := f.fallbackMinBudget
+		if minBudget <= 0 {
+			minBudget = defaultFallbackMinBudget
+		}
+		deadline, hasDeadline := searchCtx.Deadline()
+		if !hasDeadline || time.Until(deadline) >= minBudget {
+			if fbQuery, matchWithFB := domain.BuildFallbackQuery(query); fbQuery != "" {
+				fbRaw, _, _ := f.searchStores(searchCtx, fbQuery, false)
+				sortOfferStoresMinskFirst(fbRaw)
+				var fbFiltered []domain.BookOffer
+				if matchWithFB {
+					fbFiltered = filterAndSortOffers(fbQuery, fbRaw, false)
+				} else {
+					fbFiltered = filterAndSortOffers(query, fbRaw, true)
+				}
+				if len(fbFiltered) > 0 {
+					offers = fbFiltered
+					fallbackUsed = fbQuery
+				}
 			}
-			return offers[i].Stores[a].IsMinsk() && !offers[i].Stores[b].IsMinsk()
-		})
+		}
 	}
 
-	offers = filterAndSortOffers(query, offers)
-	digital = filterAndSortDigital(query, deduplicateDigital(digital))
 	sort.Strings(failed)
 
 	res := domain.SearchResult{
 		Query:         query,
+		FallbackQuery: fallbackUsed,
 		Offers:        offers,
 		Digital:       digital,
 		FailedSources: failed,
@@ -199,8 +214,52 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 	return res, nil
 }
 
+func (f *Finder) searchStores(ctx context.Context, query string, recordErrors bool) ([]domain.BookOffer, []string, int) {
+	var (
+		mu            sync.Mutex
+		wg            sync.WaitGroup
+		offers        []domain.BookOffer
+		failed        []string
+		storeFailures int
+	)
+	for _, sp := range f.stores {
+		wg.Add(1)
+		go func(p StoreProvider) {
+			defer wg.Done()
+			items, err := p.Search(ctx, query)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if recordErrors {
+					f.providerErrorsTotal.Add(1)
+					f.logger.Warn("store provider failed", "provider", p.Name(), "err", err)
+				} else {
+					f.logger.Debug("fallback store provider failed", "provider", p.Name(), "query", query, "err", err)
+				}
+				failed = append(failed, p.Name())
+				storeFailures++
+				return
+			}
+			offers = append(offers, items...)
+		}(sp)
+	}
+	wg.Wait()
+	return offers, failed, storeFailures
+}
+
+func sortOfferStoresMinskFirst(offers []domain.BookOffer) {
+	for i := range offers {
+		sort.SliceStable(offers[i].Stores, func(a, b int) bool {
+			if offers[i].Stores[a].InStock != offers[i].Stores[b].InStock {
+				return offers[i].Stores[a].InStock
+			}
+			return offers[i].Stores[a].IsMinsk() && !offers[i].Stores[b].IsMinsk()
+		})
+	}
+}
+
 func deduplicateDigital(in []domain.DigitalBook) []domain.DigitalBook {
-	seen := make(map[string]struct{}, len(in))
+	seenIdx := make(map[string]int, len(in))
 	out := make([]domain.DigitalBook, 0, len(in))
 	for _, b := range in {
 		key := b.ReaderURL
@@ -210,16 +269,28 @@ func deduplicateDigital(in []domain.DigitalBook) []domain.DigitalBook {
 		if key == "" {
 			continue
 		}
-		if _, dup := seen[key]; dup {
+		if idx, dup := seenIdx[key]; dup {
+			if out[idx].PDFURL == "" && b.PDFURL != "" {
+				out[idx].PDFURL = b.PDFURL
+			}
+			if out[idx].EPUBURL == "" && b.EPUBURL != "" {
+				out[idx].EPUBURL = b.EPUBURL
+			}
+			if out[idx].CoverURL == "" && b.CoverURL != "" {
+				out[idx].CoverURL = b.CoverURL
+			}
+			if out[idx].Author == "" && b.Author != "" {
+				out[idx].Author = b.Author
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seenIdx[key] = len(out)
 		out = append(out, b)
 	}
 	return out
 }
 
-func filterAndSortOffers(query string, in []domain.BookOffer) []domain.BookOffer {
+func filterAndSortOffers(query string, in []domain.BookOffer, strict bool) []domain.BookOffer {
 	seen := make(map[string]struct{}, len(in))
 	type scored struct {
 		offer domain.BookOffer
@@ -234,7 +305,11 @@ func filterAndSortOffers(query string, in []domain.BookOffer) []domain.BookOffer
 			continue
 		}
 		m := domain.ComputeMatch(query, o.Title, o.Author)
-		if !m.IsRelevant() {
+		rel := m.IsRelevant()
+		if strict {
+			rel = m.IsRelevantStrict()
+		}
+		if !rel {
 			continue
 		}
 		if o.URL != "" {
@@ -280,15 +355,15 @@ func filterAndSortDigital(query string, in []domain.DigitalBook) []domain.Digita
 	var kept []scored
 	for _, b := range in {
 		m := domain.ComputeMatch(query, b.Title, b.Author)
-		if !m.IsRelevant() {
+		if !m.IsRelevantStrict() {
 			continue
 		}
 		score := m.Score()
 		if b.PDFURL != "" {
-			score += 3
+			score += 4
 		}
 		if b.EPUBURL != "" {
-			score += 2
+			score += 4
 		}
 		kept = append(kept, scored{book: b, score: score})
 	}

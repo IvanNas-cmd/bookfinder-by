@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,4 +291,166 @@ func TestFinder_CacheTTLDegradationAndOutageProtection(t *testing.T) {
 			t.Fatalf("expected live offers on cache error, got %+v", res)
 		}
 	})
+}
+
+func TestDeduplicateDigital_MergesFormatsOnDuplicateReaderURL(t *testing.T) {
+	in := []domain.DigitalBook{
+		{
+			Source:    "openlibrary",
+			Title:     "Pride and Prejudice",
+			ReaderURL: "https://archive.org/details/prideprejudice00austuoft",
+			PDFURL:    "https://archive.org/download/prideprejudice00austuoft/prideprejudice00austuoft.pdf",
+		},
+		{
+			Source:    "archive.org",
+			Title:     "Pride and Prejudice",
+			Author:    "Jane Austen",
+			CoverURL:  "https://covers.openlibrary.org/b/id/1-L.jpg",
+			ReaderURL: "https://archive.org/details/prideprejudice00austuoft",
+			EPUBURL:   "https://archive.org/download/prideprejudice00austuoft/prideprejudice00austuoft.epub",
+		},
+	}
+
+	out := deduplicateDigital(in)
+	if len(out) != 1 {
+		t.Fatalf("expected 1 merged entry, got %d", len(out))
+	}
+	if out[0].PDFURL == "" || out[0].EPUBURL == "" || out[0].Author != "Jane Austen" || out[0].CoverURL == "" {
+		t.Fatalf("expected merged PDF, EPUB, Author, and CoverURL, got %+v", out[0])
+	}
+}
+
+type scriptStoreProvider struct {
+	name    string
+	calls   atomic.Int32
+	mu      sync.Mutex
+	queries []string
+	fn      func(query string) ([]domain.BookOffer, error)
+}
+
+func (s *scriptStoreProvider) Name() string { return s.name }
+func (s *scriptStoreProvider) Search(_ context.Context, query string) ([]domain.BookOffer, error) {
+	s.calls.Add(1)
+	s.mu.Lock()
+	s.queries = append(s.queries, query)
+	s.mu.Unlock()
+	return s.fn(query)
+}
+
+func TestFinder_FallbackKeywordRecovery(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := &scriptStoreProvider{
+		name: "belkniga",
+		fn: func(q string) ([]domain.BookOffer, error) {
+			if q == "Harry Poter" {
+				return nil, nil
+			}
+			if q == "harry" {
+				return []domain.BookOffer{
+					{Source: "belkniga", Title: "Dirty Harry", URL: "https://b/dirty"},
+					{Source: "belkniga", Title: "Harry Potter and the Philosopher's Stone", URL: "https://b/hp"},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+
+	f := NewFinder([]StoreProvider{st}, nil, nil, 6*time.Second, time.Minute, logger)
+	res, err := f.Search(context.Background(), "Harry Poter")
+	if err != nil {
+		t.Fatalf("Search err: %v", err)
+	}
+	if res.FallbackQuery != "harry" {
+		t.Fatalf("expected FallbackQuery=%q, got %q", "harry", res.FallbackQuery)
+	}
+	if len(res.Offers) != 1 || res.Offers[0].Title != "Harry Potter and the Philosopher's Stone" {
+		t.Fatalf("expected only Harry Potter kept (Dirty Harry blocked by strict filter), got %+v", res.Offers)
+	}
+}
+
+func TestFinder_FallbackTranslitRecovery(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := &scriptStoreProvider{
+		name: "belkniga",
+		fn: func(q string) ([]domain.BookOffer, error) {
+			if q == "достоевский идиот" {
+				return []domain.BookOffer{
+					{Source: "belkniga", Title: "Идиот. Федор Достоевский", URL: "https://b/idiot"},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+
+	f := NewFinder([]StoreProvider{st}, nil, nil, 6*time.Second, time.Minute, logger)
+	res, err := f.Search(context.Background(), "Dostoevsky Idiot")
+	if err != nil {
+		t.Fatalf("Search err: %v", err)
+	}
+	if res.FallbackQuery != "достоевский идиот" {
+		t.Fatalf("expected translit fallback query, got %q", res.FallbackQuery)
+	}
+	if len(res.Offers) != 1 || res.Offers[0].Title != "Идиот. Федор Достоевский" {
+		t.Fatalf("expected Russian Idiot recovered via translit, got %+v", res.Offers)
+	}
+}
+
+func TestFinder_FallbackSkippedWhenBudgetLowOrAllStoresFailed(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("low budget skips fallback", func(t *testing.T) {
+		st := &scriptStoreProvider{
+			name: "belkniga",
+			fn:   func(string) ([]domain.BookOffer, error) { return nil, nil },
+		}
+		f := NewFinder([]StoreProvider{st}, nil, nil, 100*time.Millisecond, time.Minute, logger)
+		if _, err := f.Search(context.Background(), "Harry Poter"); err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if got := st.calls.Load(); got != 1 {
+			t.Fatalf("expected only 1 call (fallback skipped on low budget), got %d", got)
+		}
+	})
+
+	t.Run("all stores failed skips fallback", func(t *testing.T) {
+		st := &scriptStoreProvider{
+			name: "belkniga",
+			fn:   func(string) ([]domain.BookOffer, error) { return nil, errors.New("503") },
+		}
+		f := NewFinder([]StoreProvider{st}, nil, nil, 6*time.Second, time.Minute, logger)
+		if _, err := f.Search(context.Background(), "Harry Poter"); err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if got := st.calls.Load(); got != 1 {
+			t.Fatalf("expected only 1 call (fallback skipped when all stores failed), got %d", got)
+		}
+	})
+}
+
+func TestFinder_StrictDigitalBlocksSingleWordNoise(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	f := NewFinder(
+		nil,
+		[]DigitalProvider{
+			stubDigitalProvider{
+				name: "wikisource",
+				books: []domain.DigitalBook{
+					{Source: "wikisource.ru", Title: "Мастер Иоганн Вахт (Гофман; Бекетова)", ReaderURL: "https://w/noise"},
+					{Source: "archive.org", Title: "Мастер и Маргарита", ReaderURL: "https://a/ok"},
+				},
+			},
+		},
+		nil,
+		time.Second,
+		time.Minute,
+		logger,
+	)
+
+	res, err := f.Search(context.Background(), "Мастер и Маргарита")
+	if err != nil {
+		t.Fatalf("Search err: %v", err)
+	}
+	if len(res.Digital) != 1 || res.Digital[0].Title != "Мастер и Маргарита" {
+		t.Fatalf("expected strict digital filter to block single-word noise, got %+v", res.Digital)
+	}
 }
