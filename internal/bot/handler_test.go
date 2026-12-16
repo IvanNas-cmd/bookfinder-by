@@ -270,6 +270,9 @@ func assertKeyboardCallbacksValid(t *testing.T, name string, kb *models.InlineKe
 	}
 	for rIdx, row := range kb.InlineKeyboard {
 		for cIdx, btn := range row {
+			if btn.URL != "" && btn.CallbackData != "" {
+				t.Fatalf("%s[%d][%d] sets both URL and CallbackData", name, rIdx, cIdx)
+			}
 			if btn.CallbackData == "" {
 				continue
 			}
@@ -287,19 +290,20 @@ func TestCallbackDataWithin64Bytes(t *testing.T) {
 		Query:         strings.Repeat("Достоевский", 10),
 		FailedSources: []string{"belkniga"},
 		Offers: []domain.BookOffer{
-			{Source: "belkniga", Title: "Идиот", Language: domain.LangRU, PriceBYN: "20.00"},
+			{Source: "belkniga", Title: "Идиот", Language: domain.LangRU, PriceBYN: "20.00", URL: "https://belkniga.by/1"},
 		},
 		Digital: []domain.DigitalBook{
-			{Source: "wikisource.ru", Title: "Идиот", Language: "ru"},
+			{Source: "wikisource.ru", Title: "Идиот", Language: "ru", EPUBURL: "https://ws-export.wmcloud.org/tool/book.php", ReaderURL: "https://ru.wikisource.org/wiki/1"},
 		},
 	}
 
-	assertKeyboardCallbacksValid(t, "searchListAll", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll))
+	assertKeyboardCallbacksValid(t, "searchListOffersTab", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers))
+	assertKeyboardCallbacksValid(t, "searchListDigitalTab", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabDigital))
 	assertKeyboardCallbacksValid(t, "searchListENEmpty", searchListKeyboard(sid, domain.SearchResult{
 		Query: "Идиот", Offers: res.Offers, FailedSources: []string{"chitatel"},
-	}, domain.CityMinsk, domain.LangEN))
-	assertKeyboardCallbacksValid(t, "offerDetailWorstCase", offerDetailKeyboard(sid, 999999, domain.CityMinsk, true, true, math.MaxInt64))
-	assertKeyboardCallbacksValid(t, "digitalDetail", digitalDetailKeyboard(sid, 999999))
+	}, domain.CityMinsk, domain.LangEN, TabOffers))
+	assertKeyboardCallbacksValid(t, "offerDetailWorstCase", offerDetailKeyboard(sid, res.Offers[0], 999999, domain.CityMinsk, true, true, math.MaxInt64))
+	assertKeyboardCallbacksValid(t, "digitalDetail", digitalDetailKeyboard(sid, res.Digital[0], 999999))
 	assertKeyboardCallbacksValid(t, "startKeyboard", startKeyboard(domain.CityMinsk, domain.LangAll))
 	assertKeyboardCallbacksValid(t, "cityKeyboard", cityKeyboard(domain.CityBelarus))
 	assertKeyboardCallbacksValid(t, "langKeyboard", langKeyboard(domain.LangEN))
@@ -378,12 +382,12 @@ func TestExecuteSearch_WaitingStatusAndFastPathPartialFailure(t *testing.T) {
 			t.Fatalf("expected 1 waiting status message, got %+v", sentMsgs)
 		}
 		edits := tg.callsFor("editMessageText")
-		if len(edits) != 1 || !strings.Contains(edits[0].Text, "Выбери издание") {
+		if len(edits) != 1 || !strings.Contains(edits[0].Text, "Выбери номер ниже") {
 			t.Fatalf("expected waiting message edited into list, got %+v", edits)
 		}
 	})
 
-	t.Run("fast path includes partial failure warning and omits back button", func(t *testing.T) {
+	t.Run("fast path includes partial failure warning, native URL button, and omits back button", func(t *testing.T) {
 		tg := newFakeTGServer(t)
 		store := newStubUserStore()
 		finder := stubFinderFunc(func(context.Context, string) (domain.SearchResult, error) {
@@ -393,6 +397,7 @@ func TestExecuteSearch_WaitingStatusAndFastPathPartialFailure(t *testing.T) {
 				Offers: []domain.BookOffer{{
 					Source:   "belkniga",
 					Title:    "Редкая книга",
+					PriceBYN: "24.50",
 					URL:      "https://belkniga.by/1",
 					CoverURL: "https://belkniga.by/cover.jpg",
 				}},
@@ -412,7 +417,10 @@ func TestExecuteSearch_WaitingStatusAndFastPathPartialFailure(t *testing.T) {
 		if !strings.Contains(lastMsg.Text, "Читатель.by") || !strings.Contains(lastMsg.Text, "неполными") {
 			t.Fatalf("expected partial failure warning in fast-path card, got:\n%s", lastMsg.Text)
 		}
-		if strings.Contains(lastMsg.ReplyMarkup, "Назад к списку") {
+		if !strings.Contains(lastMsg.ReplyMarkup, "Открыть в Белкнига") || !strings.Contains(lastMsg.ReplyMarkup, `"https://belkniga.by/1"`) {
+			t.Fatalf("expected native store URL button in fast-path card, got markup=%s", lastMsg.ReplyMarkup)
+		}
+		if strings.Contains(lastMsg.ReplyMarkup, "К списку") {
 			t.Fatalf("did not expect Back button on fast-path single result, got markup=%s", lastMsg.ReplyMarkup)
 		}
 	})
@@ -455,8 +463,11 @@ func TestNavigation_CoverCleanupAndCityHeaderPreservation(t *testing.T) {
 		t.Fatalf("expected list message 50 deleted when cover card opened, got %+v", dels)
 	}
 	sent := tg.callsFor("sendMessage")
-	if len(sent) != 1 || !strings.Contains(sent[0].ReplyMarkup, `"list:b:`+sid+`:101"`) {
-		t.Fatalf("expected back button carrying photoMsgID 101, got %+v", sent)
+	if len(sent) != 1 || !strings.Contains(sent[0].ReplyMarkup, `"list:b:`+sid+`:101:o"`) {
+		t.Fatalf("expected back button carrying photoMsgID 101 and tab o, got %+v", sent)
+	}
+	if !strings.Contains(sent[0].ReplyMarkup, "Открыть в Белкнига") {
+		t.Fatalf("expected native URL button on paper card, got markup=%s", sent[0].ReplyMarkup)
 	}
 
 	// 2. Click Back to list -> deletes photoMsgID 101 and edits detail msg 102 back into list.
@@ -464,7 +475,7 @@ func TestNavigation_CoverCleanupAndCityHeaderPreservation(t *testing.T) {
 		CallbackQuery: &models.CallbackQuery{
 			ID:   "cb-2",
 			From: models.User{ID: 1},
-			Data: fmt.Sprintf("list:b:%s:101", sid),
+			Data: fmt.Sprintf("list:b:%s:101:o", sid),
 			Message: models.MaybeInaccessibleMessage{
 				Message: &models.Message{ID: 102, Chat: models.Chat{ID: 100}},
 			},
@@ -475,7 +486,7 @@ func TestNavigation_CoverCleanupAndCityHeaderPreservation(t *testing.T) {
 		t.Fatalf("expected cover photo 101 deleted on back-to-list, got %+v", dels)
 	}
 	edits := tg.callsFor("editMessageText")
-	if len(edits) != 1 || !strings.Contains(edits[0].Text, "Выбери издание") {
+	if len(edits) != 1 || !strings.Contains(edits[0].Text, "Выбери номер ниже") {
 		t.Fatalf("expected detail message edited back into search list, got %+v", edits)
 	}
 
@@ -655,5 +666,103 @@ func TestSettingsCallback_DoesNotClobberStartWithOldSearch(t *testing.T) {
 	city, _ := store.GetUserCity(context.Background(), 1)
 	if city != domain.CityBelarus {
 		t.Fatalf("expected user city updated to %q, got %q", domain.CityBelarus, city)
+	}
+}
+
+func TestTabSwitchingAndDigitalURLButtons(t *testing.T) {
+	tg := newFakeTGServer(t)
+	h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	res := domain.SearchResult{
+		Query: "Pride and Prejudice",
+		Offers: []domain.BookOffer{
+			{Source: "officeton", Title: "Pride and Prejudice", PriceBYN: "29.00", URL: "https://officetonmarket.by/p"},
+			{Source: "belkniga", Title: "Гордость и предубеждение", PriceBYN: "19.00", URL: "https://belkniga.by/p"},
+		},
+		Digital: []domain.DigitalBook{{
+			Source:    "openlibrary",
+			Title:     "Pride and Prejudice",
+			Author:    "Jane Austen",
+			Language:  "eng",
+			PDFURL:    "https://archive.org/download/p/p.pdf",
+			EPUBURL:   "https://archive.org/download/p/p.epub",
+			ReaderURL: "https://archive.org/details/p",
+		}},
+	}
+	sid := h.saveSession(1, res)
+
+	// 1. Default search list keyboard sits on Offers tab and offers compact [1], [2] + tab switchers.
+	offersKB := searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers)
+	assertKeyboardCallbacksValid(t, "offersKB", offersKB)
+	if len(offersKB.InlineKeyboard[0]) != 2 || offersKB.InlineKeyboard[0][0].Text != "1" || offersKB.InlineKeyboard[0][1].CallbackData != "pick:o:"+sid+":1" {
+		t.Fatalf("expected compact [1] [2] offer buttons, got %+v", offersKB.InlineKeyboard[0])
+	}
+	if offersKB.InlineKeyboard[1][1].CallbackData != "list:t:"+sid+":d" {
+		t.Fatalf("expected digital tab switch button, got %+v", offersKB.InlineKeyboard[1])
+	}
+
+	// 2. Click Бесплатно tab -> edits message to digital tab with pick:d: buttons.
+	h.handleListCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-tab",
+			From: models.User{ID: 1},
+			Data: "list:t:" + sid + ":d",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 55, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	edits := tg.callsFor("editMessageText")
+	if len(edits) != 1 || !strings.Contains(edits[0].Text, "<b>Бесплатно (1)</b>") {
+		t.Fatalf("expected digital tab text, got %+v", edits)
+	}
+	if !strings.Contains(edits[0].ReplyMarkup, `"pick:d:`+sid+`:0"`) || !strings.Contains(edits[0].ReplyMarkup, `"✓ Бесплатно (1)"`) {
+		t.Fatalf("expected active digital tab keyboard, got markup=%s", edits[0].ReplyMarkup)
+	}
+
+	// 3. Pick digital card -> shows PDF, EPUB, Reader native URL buttons and Back to digital tab.
+	h.handlePickCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-dig",
+			From: models.User{ID: 1},
+			Data: "pick:d:" + sid + ":0",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 55, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	edits = tg.callsFor("editMessageText")
+	cardEdit := edits[len(edits)-1]
+	for _, want := range []string{"Скачать PDF ↗", "Скачать EPUB ↗", "Читать онлайн ↗", `"list:b:` + sid + `:0:d"`} {
+		if !strings.Contains(cardEdit.ReplyMarkup, want) {
+			t.Fatalf("expected %q in digital detail markup, got %s", want, cardEdit.ReplyMarkup)
+		}
+	}
+
+	// 4. Back from digital detail returns directly to digital tab.
+	h.handleListCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-back-dig",
+			From: models.User{ID: 1},
+			Data: "list:b:" + sid + ":0:d",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 55, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	edits = tg.callsFor("editMessageText")
+	backEdit := edits[len(edits)-1]
+	if !strings.Contains(backEdit.Text, "<b>Бесплатно (1)</b>") {
+		t.Fatalf("expected back from digital card to preserve digital tab, got:\n%s", backEdit.Text)
+	}
+
+	// 5. Unsafe non-HTTP URL must not produce a Telegram URL button.
+	unsafeKB := offerDetailKeyboard(sid, domain.BookOffer{Source: "belkniga", URL: "javascript:alert(1)"}, 0, domain.CityMinsk, true, false, 0)
+	for _, row := range unsafeKB.InlineKeyboard {
+		for _, btn := range row {
+			if btn.URL != "" {
+				t.Fatalf("did not expect unsafe URL button, got %+v", btn)
+			}
+		}
 	}
 }

@@ -35,13 +35,35 @@ func TestValidateQuery(t *testing.T) {
 	}
 }
 
+func TestCleanDisplayTitle(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`Книга "1984" Джордж Оруэлл`, `"1984" Джордж Оруэлл`},
+		{`Книга «Преступление и наказание»`, `Преступление и наказание`},
+		{`Книга на английском языке "Harry Potter 1-3 Box Set: A Magical", Rowling J.K.`, `"Harry Potter 1-3 Box Set: A Magical", Rowling J.K.`},
+		{`Книга: «Мастер и Маргарита» — купить в Минске`, `Мастер и Маргарита`},
+		{`Электронная книга Идиот | chitatel.by`, `Идиот`},
+		{`Книга джунглей`, `Книга джунглей`},
+		{`Книга перемен`, `Книга перемен`},
+		{`Книга о вкусной и здоровой пище`, `Книга о вкусной и здоровой пище`},
+	}
+	for _, tc := range cases {
+		if got := cleanDisplayTitle(tc.in); got != tc.want {
+			t.Fatalf("cleanDisplayTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestFormatSearchList_TwoStepAndOriginalFilter(t *testing.T) {
 	res := domain.SearchResult{
-		Query: "The Great Gatsby",
+		Query:         "The Great Gatsby",
+		FallbackQuery: "Great Gatsby",
 		Offers: []domain.BookOffer{
 			{
 				Source:   "officeton",
-				Title:    "The Great Gatsby",
+				Title:    "Книга «The Great Gatsby»",
 				Author:   "F. Scott Fitzgerald",
 				Language: domain.LangEN,
 				PriceBYN: "39.90",
@@ -69,14 +91,25 @@ func TestFormatSearchList_TwoStepAndOriginalFilter(t *testing.T) {
 	}
 
 	allMsg := FormatSearchList(res, domain.CityMinsk, domain.LangAll)
-	if !strings.Contains(allMsg, "Выбери издание для подробностей") {
-		t.Fatalf("expected 2-step selection prompt, got:\n%s", allMsg)
+	if !strings.Contains(allMsg, "Выбери номер ниже") {
+		t.Fatalf("expected compact selection prompt, got:\n%s", allMsg)
 	}
-	if !strings.Contains(allMsg, "Офистон Маркет") || !strings.Contains(allMsg, "Internet Archive") {
-		t.Fatalf("expected readable store and archive labels, got:\n%s", allMsg)
+	if !strings.Contains(allMsg, "Показаны результаты для похожего запроса: «Great Gatsby»") {
+		t.Fatalf("expected fallback query notice, got:\n%s", allMsg)
+	}
+	if !strings.Contains(allMsg, "<b>В магазинах (2)</b>") || !strings.Contains(allMsg, "Бесплатно: 1") {
+		t.Fatalf("expected stores tab header with digital count, got:\n%s", allMsg)
+	}
+	if !strings.Contains(allMsg, "Офистон Маркет") || strings.Contains(allMsg, "Книга «The Great Gatsby»") {
+		t.Fatalf("expected readable store label and cleaned title, got:\n%s", allMsg)
 	}
 	if strings.ContainsAny(allMsg, "📖🇬🇧🔤📱📍⭐🔍🌍") {
 		t.Fatalf("expected clean emoji-free Telegram typography, got:\n%s", allMsg)
+	}
+
+	digMsg := FormatSearchListTab(res, domain.CityMinsk, domain.LangAll, TabDigital)
+	if !strings.Contains(digMsg, "<b>Бесплатно (1)</b>") || !strings.Contains(digMsg, "Internet Archive · PDF, Онлайн") {
+		t.Fatalf("expected digital tab list with format badges, got:\n%s", digMsg)
 	}
 
 	enOffers, enDigital := FilterResultByLang(res, domain.LangEN)
@@ -106,34 +139,34 @@ func TestFormatOfferDetail_IsolatedStoresPerEdition(t *testing.T) {
 		Description: strings.Repeat("Очень длинная аннотация книги. ", 60),
 		Stores:      []domain.StoreStock{sharedStore, sharedStore, brestStore},
 	}
-	digitals := []domain.DigitalBook{{
-		Source:    "wikisource.ru",
-		Title:     "Мастер и Маргарита",
-		PDFURL:    "https://ru.wikisource.org/1.pdf",
-		ReaderURL: "https://ru.wikisource.org/wiki/1",
-	}}
 
 	caption := FormatOfferCaption(offer)
 	if len([]rune(caption)) > 1024 {
 		t.Fatalf("caption exceeds Telegram 1024 rune limit: %d", len([]rune(caption)))
 	}
+	if len([]rune(caption)) > 450 {
+		t.Fatalf("expected concise caption (~280 char description), got %d runes:\n%s", len([]rune(caption)), caption)
+	}
 	if !strings.Contains(caption, "17.47 BYN") || !strings.Contains(caption, "М. Булгаков") {
 		t.Fatalf("unexpected caption: %s", caption)
 	}
 
-	minskDetail := FormatOfferDetail(offer, domain.CityMinsk, digitals, false)
+	minskDetail := FormatOfferDetail(offer, domain.CityMinsk, false)
 	if strings.Count(minskDetail, "пр-т Победителей, 11") != 1 {
 		t.Fatalf("expected deduplicated Minsk store, got:\n%s", minskDetail)
+	}
+	if !strings.Contains(minskDetail, "Наличие в Минске (1)") {
+		t.Fatalf("expected Minsk store counter header, got:\n%s", minskDetail)
 	}
 	if strings.Contains(minskDetail, "Машерова") {
 		t.Fatalf("expected Brest store hidden under Minsk filter, got:\n%s", minskDetail)
 	}
-	if !strings.Contains(minskDetail, "Викитека") {
-		t.Fatalf("expected readable Wikisource label, got:\n%s", minskDetail)
+	if strings.Contains(minskDetail, "Открытые архивы") || strings.Contains(minskDetail, "Открыть страницу") {
+		t.Fatalf("did not expect duplicate archive block or raw store anchor in detail text, got:\n%s", minskDetail)
 	}
 
-	byDetail := FormatOfferDetail(offer, domain.CityBelarus, nil, true)
-	if !strings.Contains(byDetail, "Машерова") || !strings.Contains(byDetail, "Победителей") {
+	byDetail := FormatOfferDetail(offer, domain.CityBelarus, true)
+	if !strings.Contains(byDetail, "Наличие по Беларуси (2)") || !strings.Contains(byDetail, "Машерова") || !strings.Contains(byDetail, "Победителей") {
 		t.Fatalf("expected both Minsk and Brest in All-Belarus mode, got:\n%s", byDetail)
 	}
 }
@@ -143,9 +176,31 @@ func TestFormatOfferDetail_NoMinskStoresShowsHint(t *testing.T) {
 		Source: "belkniga", Title: "Редкая книга", PriceBYN: "10.00", URL: "https://belkniga.by/r/",
 		Stores: []domain.StoreStock{{City: "Брест", Address: "г. Брест, ул. Советская, 1", InStock: true}},
 	}
-	msg := FormatOfferDetail(offer, domain.CityMinsk, nil, true)
+	msg := FormatOfferDetail(offer, domain.CityMinsk, true)
 	if !strings.Contains(msg, "В Минске сейчас нет в наличии") {
 		t.Fatalf("expected regional fallback hint, got: %s", msg)
+	}
+}
+
+func TestFormatDigitalDetail_ConciseLayout(t *testing.T) {
+	d := domain.DigitalBook{
+		Source:    "openlibrary",
+		Title:     `Книга "Pride and Prejudice"`,
+		Author:    "Jane Austen",
+		Language:  "eng",
+		PDFURL:    "https://archive.org/download/p/p.pdf",
+		EPUBURL:   "https://archive.org/download/p/p.epub",
+		ReaderURL: "https://archive.org/details/p",
+	}
+	msg := FormatDigitalDetail(d, "belkniga")
+	if !strings.Contains(msg, "<code>EN</code>") || !strings.Contains(msg, "Jane Austen") || !strings.Contains(msg, "Open Library") {
+		t.Fatalf("expected concise digital header, got:\n%s", msg)
+	}
+	if strings.Contains(msg, `<a href=`) {
+		t.Fatalf("digital links should use native URL buttons rather than duplicate body anchors, got:\n%s", msg)
+	}
+	if !strings.Contains(msg, "Белкнига") {
+		t.Fatalf("expected partial failure warning preserved, got:\n%s", msg)
 	}
 }
 
@@ -206,7 +261,7 @@ func TestFormatOfferDetail_EscapingMapsAvailabilityAndPartialFailure(t *testing.
 		}},
 	}
 
-	out := FormatOfferDetail(offer, domain.CityMinsk, nil, true, "chitatel", "belkniga", "wikisource", "openlibrary")
+	out := FormatOfferDetail(offer, domain.CityMinsk, true, "chitatel", "belkniga", "wikisource", "openlibrary")
 	if vLen := visibleUTF16Len(out); vLen > 4096 {
 		t.Fatalf("detail visible UTF-16 length exceeds 4096: %d", vLen)
 	}

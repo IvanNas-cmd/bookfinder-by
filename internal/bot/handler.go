@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -214,8 +215,9 @@ func (h *Handler) executeSearch(ctx context.Context, b *tgbot.Bot, userID, chatI
 		return
 	}
 
-	msg := FormatSearchList(res, city, lang)
-	kb := optionalMarkup(searchListKeyboard(sid, res, city, lang))
+	tab := DefaultSearchTab(res, lang)
+	msg := FormatSearchListTab(res, city, lang, tab)
+	kb := optionalMarkup(searchListKeyboard(sid, res, city, lang, tab))
 	if statusMsgID > 0 && h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 		ChatID:             chatID,
 		MessageID:          statusMsgID,
@@ -270,8 +272,8 @@ func (h *Handler) sendOfferDetail(
 		}
 	}
 
-	text := FormatOfferDetail(offer, city, res.Digital, includeHeader, res.FailedSources...)
-	kb := offerDetailKeyboard(sid, offerIdx, city, includeHeader, showBack, photoMsgID)
+	text := FormatOfferDetail(offer, city, includeHeader, res.FailedSources...)
+	kb := offerDetailKeyboard(sid, offer, offerIdx, city, includeHeader, showBack, photoMsgID)
 
 	if photoMsgID == 0 && replaceMsgID > 0 {
 		if h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
@@ -327,7 +329,7 @@ func (h *Handler) handleInlineQuery(ctx context.Context, b *tgbot.Bot, iq *model
 		Description:  desc,
 		ThumbnailURL: thumb,
 		InputMessageContent: &models.InputTextMessageContent{
-			MessageText:        FormatSearchList(res, domain.CityMinsk, domain.LangAll),
+			MessageText:        FormatSearchResult(res, domain.CityMinsk),
 			ParseMode:          models.ParseModeHTML,
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		},
@@ -626,9 +628,37 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 	msgID := cb.Message.Message.ID
 
 	switch {
+	case strings.HasPrefix(cb.Data, "list:t:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:t:"), ":")
+		if len(parts) != 2 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		sid := parts[0]
+		tab := TabOffers
+		if parts[1] == TabDigital {
+			tab = TabDigital
+		}
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "", false)
+		city := h.getUserCity(ctx, cb.From.ID)
+		lang := h.getUserLang(ctx, cb.From.ID)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:             chatID,
+			MessageID:          msgID,
+			Text:               FormatSearchListTab(res, city, lang, tab),
+			ParseMode:          models.ParseModeHTML,
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang, tab)),
+			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+		})
+
 	case strings.HasPrefix(cb.Data, "list:b:"):
 		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:b:"), ":")
-		if len(parts) != 2 {
+		if len(parts) != 2 && len(parts) != 3 {
 			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
 			return
 		}
@@ -649,12 +679,20 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		}
 		city := h.getUserCity(ctx, cb.From.ID)
 		lang := h.getUserLang(ctx, cb.From.ID)
+		tab := DefaultSearchTab(res, lang)
+		if len(parts) == 3 {
+			if parts[2] == TabDigital {
+				tab = TabDigital
+			} else {
+				tab = TabOffers
+			}
+		}
 		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
 			MessageID:          msgID,
-			Text:               FormatSearchList(res, city, lang),
+			Text:               FormatSearchListTab(res, city, lang, tab),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang)),
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang, tab)),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
 
@@ -676,12 +714,13 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		}
 		h.answerCB(ctx, b, cb.ID, "Регион обновлён", false)
 		lang := h.getUserLang(ctx, cb.From.ID)
+		tab := DefaultSearchTab(res, lang)
 		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
 			MessageID:          msgID,
-			Text:               FormatSearchList(res, targetCity, lang),
+			Text:               FormatSearchListTab(res, targetCity, lang, tab),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, targetCity, lang)),
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, targetCity, lang, tab)),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
 
@@ -703,12 +742,13 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		}
 		h.answerCB(ctx, b, cb.ID, "Фильтр языка обновлён", false)
 		city := h.getUserCity(ctx, cb.From.ID)
+		tab := DefaultSearchTab(res, targetLang)
 		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
 			MessageID:          msgID,
-			Text:               FormatSearchList(res, city, targetLang),
+			Text:               FormatSearchListTab(res, city, targetLang, tab),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, targetLang)),
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, targetLang, tab)),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
 
@@ -768,9 +808,9 @@ func (h *Handler) handlePickCallback(ctx context.Context, b *tgbot.Bot, update *
 		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
 			MessageID:          msgID,
-			Text:               FormatDigitalDetail(res.Digital[idx]),
+			Text:               FormatDigitalDetail(res.Digital[idx], res.FailedSources...),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        digitalDetailKeyboard(sid, idx),
+			ReplyMarkup:        digitalDetailKeyboard(sid, res.Digital[idx], idx),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
 
@@ -807,9 +847,9 @@ func (h *Handler) handlePickCallback(ctx context.Context, b *tgbot.Bot, update *
 		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
 			MessageID:          msgID,
-			Text:               FormatOfferDetail(res.Offers[idx], targetCity, res.Digital, includeHeader, res.FailedSources...),
+			Text:               FormatOfferDetail(res.Offers[idx], targetCity, includeHeader, res.FailedSources...),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        offerDetailKeyboard(sid, idx, targetCity, includeHeader, showBack, photoMsgID),
+			ReplyMarkup:        offerDetailKeyboard(sid, res.Offers[idx], idx, targetCity, includeHeader, showBack, photoMsgID),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
 
@@ -885,7 +925,7 @@ func (h *Handler) handleFavoriteCallback(ctx context.Context, b *tgbot.Bot, upda
 			return
 		}
 		if idx >= 0 && idx < len(res.Offers) {
-			title, link = res.Offers[idx].Title, res.Offers[idx].URL
+			title, link = cleanDisplayTitle(res.Offers[idx].Title), res.Offers[idx].URL
 		}
 
 	case strings.HasPrefix(cb.Data, "fav:d:"):
@@ -901,7 +941,7 @@ func (h *Handler) handleFavoriteCallback(ctx context.Context, b *tgbot.Bot, upda
 		}
 		if idx >= 0 && idx < len(res.Digital) {
 			d := res.Digital[idx]
-			title = d.Title
+			title = cleanDisplayTitle(d.Title)
 			link = d.PDFURL
 			if link == "" {
 				link = d.EPUBURL
@@ -1103,7 +1143,7 @@ func welcomeText(city, lang string) string {
 	}, "\n")
 }
 
-func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFilter string) *models.InlineKeyboardMarkup {
+func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFilter, tab string) *models.InlineKeyboardMarkup {
 	offers, digitals := FilterResultByLang(res, langFilter)
 	var rows [][]models.InlineKeyboardButton
 
@@ -1132,38 +1172,35 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 		return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
 
-	num := 0
-	for _, io := range offers {
-		if num >= 6 {
-			break
+	tab = normalizeSearchTab(tab, len(offers), len(digitals))
+	if tab == TabDigital {
+		limit := min(len(digitals), 6)
+		indices := make([]int, 0, limit)
+		for i := 0; i < limit; i++ {
+			indices = append(indices, digitals[i].Index)
 		}
-		num++
-		prefix := ""
-		if t := langTag(io.Offer.Language); t != "" {
-			prefix = "[" + t + "] "
+		rows = append(rows, buildCompactNumberRows("pick:d", sid, indices)...)
+	} else {
+		limit := min(len(offers), 6)
+		indices := make([]int, 0, limit)
+		for i := 0; i < limit; i++ {
+			indices = append(indices, offers[i].Index)
 		}
-		label := fmt.Sprintf("%d. %s%s", num, prefix, truncateUTF16(io.Offer.Title, 28))
-		if io.Offer.PriceBYN != "" {
-			label += " · " + io.Offer.PriceBYN + " BYN"
-		}
-		rows = append(rows, []models.InlineKeyboardButton{{
-			Text:         label,
-			CallbackData: fmt.Sprintf("pick:o:%s:%d", sid, io.Index),
-		}})
+		rows = append(rows, buildCompactNumberRows("pick:o", sid, indices)...)
 	}
 
-	shownDig := 0
-	for _, id := range digitals {
-		if shownDig >= 3 {
-			break
+	if len(offers) > 0 && len(digitals) > 0 {
+		offersLabel := fmt.Sprintf("Магазины (%d)", len(offers))
+		digitalLabel := fmt.Sprintf("Бесплатно (%d)", len(digitals))
+		if tab == TabDigital {
+			digitalLabel = "✓ " + digitalLabel
+		} else {
+			offersLabel = "✓ " + offersLabel
 		}
-		shownDig++
-		num++
-		label := fmt.Sprintf("%d. [PDF/Текст] %s", num, truncateUTF16(id.Book.Title, 28))
-		rows = append(rows, []models.InlineKeyboardButton{{
-			Text:         label,
-			CallbackData: fmt.Sprintf("pick:d:%s:%d", sid, id.Index),
-		}})
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: offersLabel, CallbackData: fmt.Sprintf("list:t:%s:%s", sid, TabOffers)},
+			{Text: digitalLabel, CallbackData: fmt.Sprintf("list:t:%s:%s", sid, TabDigital)},
+		})
 	}
 
 	var filterRow []models.InlineKeyboardButton
@@ -1178,16 +1215,18 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 			CallbackData: fmt.Sprintf("list:l:%s:e", sid),
 		})
 	}
-	if cityFilter == domain.CityMinsk {
-		filterRow = append(filterRow, models.InlineKeyboardButton{
-			Text:         "Вся Беларусь",
-			CallbackData: fmt.Sprintf("list:c:%s:b", sid),
-		})
-	} else {
-		filterRow = append(filterRow, models.InlineKeyboardButton{
-			Text:         "Только Минск",
-			CallbackData: fmt.Sprintf("list:c:%s:m", sid),
-		})
+	if tab == TabOffers {
+		if cityFilter == domain.CityMinsk {
+			filterRow = append(filterRow, models.InlineKeyboardButton{
+				Text:         "Вся Беларусь",
+				CallbackData: fmt.Sprintf("list:c:%s:b", sid),
+			})
+		} else {
+			filterRow = append(filterRow, models.InlineKeyboardButton{
+				Text:         "Только Минск",
+				CallbackData: fmt.Sprintf("list:c:%s:m", sid),
+			})
+		}
 	}
 	rows = append(rows, filterRow)
 
@@ -1201,7 +1240,34 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-func offerDetailKeyboard(sid string, offerIdx int, cityFilter string, includeHeader, showBack bool, photoMsgID int) *models.InlineKeyboardMarkup {
+func buildCompactNumberRows(prefix, sid string, indices []int) [][]models.InlineKeyboardButton {
+	var rows [][]models.InlineKeyboardButton
+	var row []models.InlineKeyboardButton
+	for i, origIdx := range indices {
+		row = append(row, models.InlineKeyboardButton{
+			Text:         strconv.Itoa(i + 1),
+			CallbackData: fmt.Sprintf("%s:%s:%d", prefix, sid, origIdx),
+		})
+		if len(row) == 3 {
+			rows = append(rows, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func isSafeHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "https" || u.Scheme == "http"
+}
+
+func offerDetailKeyboard(sid string, offer domain.BookOffer, offerIdx int, cityFilter string, includeHeader, showBack bool, photoMsgID int) *models.InlineKeyboardMarkup {
 	hdrFlag := "0"
 	if includeHeader {
 		hdrFlag = "1"
@@ -1211,22 +1277,23 @@ func offerDetailKeyboard(sid string, offerIdx int, cityFilter string, includeHea
 		backFlag = "1"
 	}
 
-	var topRow []models.InlineKeyboardButton
-	if showBack {
-		topRow = append(topRow, models.InlineKeyboardButton{
-			Text:         "Назад к списку",
-			CallbackData: fmt.Sprintf("list:b:%s:%d", sid, photoMsgID),
-		})
+	var rows [][]models.InlineKeyboardButton
+	if isSafeHTTPURL(offer.URL) {
+		openLabel := "Открыть в " + SourceLabel(offer.Source)
+		if offer.PriceBYN != "" {
+			openLabel += " · " + offer.PriceBYN + " BYN"
+		}
+		openLabel += " ↗"
+		rows = append(rows, []models.InlineKeyboardButton{{
+			Text: openLabel,
+			URL:  offer.URL,
+		}})
 	}
-	topRow = append(topRow, models.InlineKeyboardButton{
-		Text:         "В избранное",
-		CallbackData: fmt.Sprintf("fav:o:%s:%d", sid, offerIdx),
-	})
 
 	var cityBtn models.InlineKeyboardButton
 	if cityFilter == domain.CityMinsk {
 		cityBtn = models.InlineKeyboardButton{
-			Text:         "Показать всю Беларусь",
+			Text:         "Вся Беларусь",
 			CallbackData: fmt.Sprintf("pick:c:%s:b:%d:%s:%s:%d", sid, offerIdx, hdrFlag, backFlag, photoMsgID),
 		}
 	} else {
@@ -1235,22 +1302,48 @@ func offerDetailKeyboard(sid string, offerIdx int, cityFilter string, includeHea
 			CallbackData: fmt.Sprintf("pick:c:%s:m:%d:%s:%s:%d", sid, offerIdx, hdrFlag, backFlag, photoMsgID),
 		}
 	}
-
-	return &models.InlineKeyboardMarkup{
-		InlineKeyboard: [][]models.InlineKeyboardButton{
-			topRow,
-			{cityBtn},
-		},
+	favBtn := models.InlineKeyboardButton{
+		Text:         "В избранное",
+		CallbackData: fmt.Sprintf("fav:o:%s:%d", sid, offerIdx),
 	}
+	rows = append(rows, []models.InlineKeyboardButton{cityBtn, favBtn})
+
+	if showBack {
+		rows = append(rows, []models.InlineKeyboardButton{{
+			Text:         "← К списку",
+			CallbackData: fmt.Sprintf("list:b:%s:%d:%s", sid, photoMsgID, TabOffers),
+		}})
+	}
+
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-func digitalDetailKeyboard(sid string, digIdx int) *models.InlineKeyboardMarkup {
-	return &models.InlineKeyboardMarkup{
-		InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "Назад к списку", CallbackData: fmt.Sprintf("list:b:%s:0", sid)},
-			{Text: "В избранное", CallbackData: fmt.Sprintf("fav:d:%s:%d", sid, digIdx)},
-		}},
+func digitalDetailKeyboard(sid string, d domain.DigitalBook, digIdx int) *models.InlineKeyboardMarkup {
+	var rows [][]models.InlineKeyboardButton
+
+	var dlRow []models.InlineKeyboardButton
+	if isSafeHTTPURL(d.PDFURL) {
+		dlRow = append(dlRow, models.InlineKeyboardButton{Text: "Скачать PDF ↗", URL: d.PDFURL})
 	}
+	if isSafeHTTPURL(d.EPUBURL) {
+		dlRow = append(dlRow, models.InlineKeyboardButton{Text: "Скачать EPUB ↗", URL: d.EPUBURL})
+	}
+	if len(dlRow) > 0 {
+		rows = append(rows, dlRow)
+	}
+	if isSafeHTTPURL(d.ReaderURL) {
+		rows = append(rows, []models.InlineKeyboardButton{{
+			Text: "Читать онлайн ↗",
+			URL:  d.ReaderURL,
+		}})
+	}
+
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: "← К списку", CallbackData: fmt.Sprintf("list:b:%s:0:%s", sid, TabDigital)},
+		{Text: "В избранное", CallbackData: fmt.Sprintf("fav:d:%s:%d", sid, digIdx)},
+	})
+
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 func startKeyboard(city, lang string) *models.InlineKeyboardMarkup {
