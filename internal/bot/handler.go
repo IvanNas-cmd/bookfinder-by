@@ -1,12 +1,18 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
+	"mime"
+	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -26,6 +32,14 @@ const (
 	inlineQueryTimeout    = 8 * time.Second
 	typingRefreshInterval = 4 * time.Second
 	maxCallbackDataBytes  = 64
+	epubDownloadTimeout   = 15 * time.Second
+	epubMaxFileBytes      = 20 << 20 // 20 MiB
+	epubUserAgent         = "BookFinderBY/1.0 (+https://github.com/IvanNas-cmd/bookfinder-by)"
+)
+
+var (
+	errEPUBTooLarge      = errors.New("epub exceeds size limit")
+	errEPUBInvalidFormat = errors.New("payload is not an epub/zip")
 )
 
 // BookFinder is the search service interface consumed by the Telegram handler.
@@ -47,15 +61,19 @@ type UserStore interface {
 type searchSession struct {
 	userID  int64
 	res     domain.SearchResult
+	sortBy  string
 	savedAt time.Time
 }
 
 // Handler wires Telegram updates to the BookFinder service and UserStore.
 type Handler struct {
-	finder  BookFinder
-	store   UserStore
-	limiter *RateLimiter
-	logger  *slog.Logger
+	finder       BookFinder
+	store        UserStore
+	limiter      *RateLimiter
+	logger       *slog.Logger
+	httpClient   *http.Client
+	epubTimeout  time.Duration
+	epubMaxBytes int64
 
 	mu             sync.RWMutex
 	sessions       map[string]searchSession
@@ -74,10 +92,27 @@ func NewHandler(finder BookFinder, store UserStore, logger *slog.Logger) *Handle
 		store:          store,
 		limiter:        NewRateLimiter(2 * time.Second),
 		logger:         logger,
+		httpClient:     newEPUBHTTPClient(),
+		epubTimeout:    epubDownloadTimeout,
+		epubMaxBytes:   epubMaxFileBytes,
 		sessions:       make(map[string]searchSession),
 		maxSess:        maxSearchSessions,
 		sessTTL:        searchSessionTTL,
 		typingInterval: typingRefreshInterval,
+	}
+}
+
+func newEPUBHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
 	}
 }
 
@@ -93,6 +128,7 @@ func (h *Handler) Register(b *tgbot.Bot) {
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "lang:", tgbot.MatchTypePrefix, h.handleLangCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "list:", tgbot.MatchTypePrefix, h.handleListCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "pick:", tgbot.MatchTypePrefix, h.handlePickCallback)
+	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "dl:", tgbot.MatchTypePrefix, h.handleDownloadCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "fav:", tgbot.MatchTypePrefix, h.handleFavoriteCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "retry:", tgbot.MatchTypePrefix, h.handleRetryCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "retryq:", tgbot.MatchTypePrefix, h.handleRetryCallback)
@@ -216,8 +252,8 @@ func (h *Handler) executeSearch(ctx context.Context, b *tgbot.Bot, userID, chatI
 	}
 
 	tab := DefaultSearchTab(res, lang)
-	msg := FormatSearchListTab(res, city, lang, tab)
-	kb := optionalMarkup(searchListKeyboard(sid, res, city, lang, tab))
+	msg := FormatSearchListView(res, city, lang, tab, SortRelevance)
+	kb := optionalMarkup(searchListKeyboard(sid, res, city, lang, tab, SortRelevance))
 	if statusMsgID > 0 && h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 		ChatID:             chatID,
 		MessageID:          statusMsgID,
@@ -390,14 +426,20 @@ func (h *Handler) saveSession(userID int64, res domain.SearchResult) string {
 	h.sessions[sid] = searchSession{
 		userID:  userID,
 		res:     res,
+		sortBy:  SortRelevance,
 		savedAt: now,
 	}
 	return sid
 }
 
 func (h *Handler) getSession(userID int64, sid string) (domain.SearchResult, bool) {
+	res, _, ok := h.getSessionState(userID, sid)
+	return res, ok
+}
+
+func (h *Handler) getSessionState(userID int64, sid string) (domain.SearchResult, string, bool) {
 	if sid == "" {
-		return domain.SearchResult{}, false
+		return domain.SearchResult{}, SortRelevance, false
 	}
 	ttl := h.sessTTL
 	if ttl <= 0 {
@@ -407,9 +449,28 @@ func (h *Handler) getSession(userID int64, sid string) (domain.SearchResult, boo
 	defer h.mu.RUnlock()
 	sess, ok := h.sessions[sid]
 	if !ok || sess.userID != userID || time.Since(sess.savedAt) > ttl {
-		return domain.SearchResult{}, false
+		return domain.SearchResult{}, SortRelevance, false
 	}
-	return sess.res, true
+	return sess.res, normalizeSortBy(sess.sortBy), true
+}
+
+func (h *Handler) setSessionSort(userID int64, sid, sortBy string) (domain.SearchResult, string, bool) {
+	if sid == "" {
+		return domain.SearchResult{}, SortRelevance, false
+	}
+	ttl := h.sessTTL
+	if ttl <= 0 {
+		ttl = searchSessionTTL
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sess, ok := h.sessions[sid]
+	if !ok || sess.userID != userID || time.Since(sess.savedAt) > ttl {
+		return domain.SearchResult{}, SortRelevance, false
+	}
+	sess.sortBy = normalizeSortBy(sortBy)
+	h.sessions[sid] = sess
+	return sess.res, sess.sortBy, true
 }
 
 func newSessionID() string {
@@ -639,7 +700,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		if parts[1] == TabDigital {
 			tab = TabDigital
 		}
-		res, found := h.getSession(cb.From.ID, sid)
+		res, sortBy, found := h.getSessionState(cb.From.ID, sid)
 		if !found {
 			h.handleExpiredCallback(ctx, b, cb, true)
 			return
@@ -647,14 +708,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		h.answerCB(ctx, b, cb.ID, "", false)
 		city := h.getUserCity(ctx, cb.From.ID)
 		lang := h.getUserLang(ctx, cb.From.ID)
-		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
-			ChatID:             chatID,
-			MessageID:          msgID,
-			Text:               FormatSearchListTab(res, city, lang, tab),
-			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang, tab)),
-			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-		})
+		h.editSearchList(ctx, b, chatID, msgID, sid, res, city, lang, tab, sortBy)
 
 	case strings.HasPrefix(cb.Data, "list:b:"):
 		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:b:"), ":")
@@ -668,7 +722,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
 			return
 		}
-		res, found := h.getSession(cb.From.ID, sid)
+		res, sortBy, found := h.getSessionState(cb.From.ID, sid)
 		if !found {
 			h.handleExpiredCallback(ctx, b, cb, false)
 			return
@@ -687,14 +741,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 				tab = TabOffers
 			}
 		}
-		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
-			ChatID:             chatID,
-			MessageID:          msgID,
-			Text:               FormatSearchListTab(res, city, lang, tab),
-			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang, tab)),
-			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-		})
+		h.editSearchList(ctx, b, chatID, msgID, sid, res, city, lang, tab, sortBy)
 
 	case strings.HasPrefix(cb.Data, "list:c:"):
 		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:c:"), ":")
@@ -707,7 +754,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		if err := h.store.SetUserCity(ctx, cb.From.ID, targetCity); err != nil {
 			h.logger.Warn("set user city failed", "user_id", cb.From.ID, "err", err)
 		}
-		res, found := h.getSession(cb.From.ID, sid)
+		res, sortBy, found := h.getSessionState(cb.From.ID, sid)
 		if !found {
 			h.handleExpiredCallback(ctx, b, cb, true)
 			return
@@ -715,14 +762,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		h.answerCB(ctx, b, cb.ID, "Регион обновлён", false)
 		lang := h.getUserLang(ctx, cb.From.ID)
 		tab := DefaultSearchTab(res, lang)
-		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
-			ChatID:             chatID,
-			MessageID:          msgID,
-			Text:               FormatSearchListTab(res, targetCity, lang, tab),
-			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, targetCity, lang, tab)),
-			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-		})
+		h.editSearchList(ctx, b, chatID, msgID, sid, res, targetCity, lang, tab, sortBy)
 
 	case strings.HasPrefix(cb.Data, "list:l:"):
 		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:l:"), ":")
@@ -735,7 +775,7 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		if err := h.store.SetUserLang(ctx, cb.From.ID, targetLang); err != nil {
 			h.logger.Warn("set user lang failed", "user_id", cb.From.ID, "err", err)
 		}
-		res, found := h.getSession(cb.From.ID, sid)
+		res, sortBy, found := h.getSessionState(cb.From.ID, sid)
 		if !found {
 			h.handleExpiredCallback(ctx, b, cb, true)
 			return
@@ -743,18 +783,54 @@ func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *
 		h.answerCB(ctx, b, cb.ID, "Фильтр языка обновлён", false)
 		city := h.getUserCity(ctx, cb.From.ID)
 		tab := DefaultSearchTab(res, targetLang)
-		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
-			ChatID:             chatID,
-			MessageID:          msgID,
-			Text:               FormatSearchListTab(res, city, targetLang, tab),
-			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, targetLang, tab)),
-			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-		})
+		h.editSearchList(ctx, b, chatID, msgID, sid, res, city, targetLang, tab, sortBy)
+
+	case strings.HasPrefix(cb.Data, "list:s:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:s:"), ":")
+		if len(parts) != 2 || (parts[1] != SortPrice && parts[1] != SortRelevance) {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		sid := parts[0]
+		res, sortBy, found := h.setSessionSort(cb.From.ID, sid, parts[1])
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		notice := "Сортировка: по релевантности"
+		if sortBy == SortPrice {
+			notice = "Сортировка: сначала дешёвые"
+		}
+		h.answerCB(ctx, b, cb.ID, notice, false)
+		city := h.getUserCity(ctx, cb.From.ID)
+		lang := h.getUserLang(ctx, cb.From.ID)
+		h.editSearchList(ctx, b, chatID, msgID, sid, res, city, lang, TabOffers, sortBy)
 
 	default:
 		h.handleExpiredCallback(ctx, b, cb, false)
 	}
+}
+
+func (h *Handler) editSearchList(
+	ctx context.Context,
+	b *tgbot.Bot,
+	chatID int64,
+	msgID int,
+	sid string,
+	res domain.SearchResult,
+	city string,
+	lang string,
+	tab string,
+	sortBy string,
+) {
+	h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+		ChatID:             chatID,
+		MessageID:          msgID,
+		Text:               FormatSearchListView(res, city, lang, tab, sortBy),
+		ParseMode:          models.ParseModeHTML,
+		ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang, tab, sortBy)),
+		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+	})
 }
 
 func (h *Handler) handlePickCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
@@ -969,6 +1045,175 @@ func (h *Handler) handleFavoriteCallback(ctx context.Context, b *tgbot.Bot, upda
 	h.answerCB(ctx, b, cb.ID, "Сохранено в /favorites", false)
 }
 
+func (h *Handler) handleDownloadCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
+	if update.CallbackQuery == nil {
+		return
+	}
+	cb := update.CallbackQuery
+	if cb.Message.Message == nil {
+		h.answerCB(ctx, b, cb.ID, "Сообщение устарело — введи название книги ещё раз.", true)
+		return
+	}
+	if !strings.HasPrefix(cb.Data, "dl:e:") {
+		h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+		return
+	}
+	sid, idx, ok := parseSIDIndex(strings.TrimPrefix(cb.Data, "dl:e:"))
+	if !ok {
+		h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+		return
+	}
+	res, found := h.getSession(cb.From.ID, sid)
+	if !found {
+		h.handleExpiredCallback(ctx, b, cb, false)
+		return
+	}
+	if idx < 0 || idx >= len(res.Digital) || !isSafeHTTPURL(res.Digital[idx].EPUBURL) {
+		h.answerCB(ctx, b, cb.ID, "Ссылка на EPUB недоступна.", false)
+		return
+	}
+
+	d := res.Digital[idx]
+	chatID := cb.Message.Message.Chat.ID
+	h.answerCB(ctx, b, cb.ID, "Загружаю EPUB…", false)
+	h.sendChatAction(ctx, b, chatID, models.ChatActionUploadDocument)
+
+	data, err := h.downloadEPUB(ctx, d.EPUBURL)
+	if err != nil {
+		h.logger.Warn("download epub failed", "user_id", cb.From.ID, "url", d.EPUBURL, "err", err)
+		h.sendEPUBFallback(ctx, b, chatID, d, err)
+		return
+	}
+
+	filename := sanitizeEPUBFilename(d.Title)
+	caption := fmt.Sprintf("<b>%s</b>", html.EscapeString(truncateUTF16(cleanDisplayTitle(d.Title), 160)))
+	if d.Author != "" {
+		caption += "\n" + html.EscapeString(truncateUTF16(d.Author, 80))
+	}
+
+	_, sendErr := b.SendDocument(ctx, &tgbot.SendDocumentParams{
+		ChatID: chatID,
+		Document: &models.InputFileUpload{
+			Filename: filename,
+			Data:     bytes.NewReader(data),
+		},
+		Caption:   caption,
+		ParseMode: models.ParseModeHTML,
+	})
+	if sendErr != nil {
+		h.logger.Warn("telegram sendDocument failed", "chat_id", chatID, "filename", filename, "err", sendErr)
+		h.sendEPUBFallback(ctx, b, chatID, d, sendErr)
+	}
+}
+
+func (h *Handler) downloadEPUB(ctx context.Context, rawURL string) ([]byte, error) {
+	timeout := h.epubTimeout
+	if timeout <= 0 {
+		timeout = epubDownloadTimeout
+	}
+	maxBytes := h.epubMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = epubMaxFileBytes
+	}
+	client := h.httpClient
+	if client == nil {
+		client = newEPUBHTTPClient()
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", epubUserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			h.logger.Warn("close epub response body failed", "url", rawURL, "err", closeErr)
+		}
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, errEPUBTooLarge
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errEPUBTooLarge
+	}
+	if !isValidEPUBPayload(resp.Header.Get("Content-Type"), data) {
+		return nil, errEPUBInvalidFormat
+	}
+	return data, nil
+}
+
+func isValidEPUBPayload(contentType string, data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	head := strings.ToLower(strings.TrimSpace(string(data[:min(len(data), 512)])))
+	if strings.HasPrefix(head, "<!doctype") ||
+		strings.HasPrefix(head, "<html") ||
+		strings.HasPrefix(head, "<head") ||
+		strings.HasPrefix(head, "<body") ||
+		strings.Contains(head, "<html") {
+		return false
+	}
+	if bytes.HasPrefix(data, []byte{0x50, 0x4B, 0x03, 0x04}) {
+		return true
+	}
+	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil && strings.EqualFold(mediaType, "application/epub+zip") {
+		return true
+	}
+	return false
+}
+
+func (h *Handler) sendEPUBFallback(ctx context.Context, b *tgbot.Bot, chatID int64, d domain.DigitalBook, err error) {
+	reason := "Не удалось автоматически загрузить файл EPUB."
+	var netErr net.Error
+	switch {
+	case errors.Is(err, errEPUBTooLarge):
+		reason = "Файл EPUB больше лимита бота (20 МБ)."
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		reason = "Библиотека не успела отдать EPUB за 15 секунд."
+	case errors.Is(err, errEPUBInvalidFormat):
+		reason = "Источник вернул веб-страницу вместо готового EPUB-файла."
+	}
+
+	text := fmt.Sprintf("%s\n\nОткрой и скачай файл напрямую в браузере:\n<a href=\"%s\">%s</a>",
+		html.EscapeString(reason),
+		html.EscapeString(d.EPUBURL),
+		html.EscapeString(truncateUTF16(cleanDisplayTitle(d.Title), 80)+".epub"),
+	)
+	var kb models.ReplyMarkup
+	if isSafeHTTPURL(d.EPUBURL) {
+		kb = &models.InlineKeyboardMarkup{
+			InlineKeyboard: [][]models.InlineKeyboardButton{{
+				{Text: "Скачать EPUB в браузере ↗", URL: d.EPUBURL},
+			}},
+		}
+	}
+	h.sendMsg(ctx, b, &tgbot.SendMessageParams{
+		ChatID:             chatID,
+		Text:               text,
+		ParseMode:          models.ParseModeHTML,
+		ReplyMarkup:        kb,
+		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+	})
+}
+
 func (h *Handler) handleRetryCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
 	if update.CallbackQuery == nil {
 		return
@@ -1122,11 +1367,15 @@ func (h *Handler) answerCB(ctx context.Context, b *tgbot.Bot, cbID, text string,
 }
 
 func (h *Handler) sendTyping(ctx context.Context, b *tgbot.Bot, chatID int64) {
+	h.sendChatAction(ctx, b, chatID, models.ChatActionTyping)
+}
+
+func (h *Handler) sendChatAction(ctx context.Context, b *tgbot.Bot, chatID int64, action models.ChatAction) {
 	if _, err := b.SendChatAction(ctx, &tgbot.SendChatActionParams{
 		ChatID: chatID,
-		Action: models.ChatActionTyping,
+		Action: action,
 	}); err != nil {
-		h.logger.Warn("telegram sendChatAction failed", "chat_id", chatID, "err", err)
+		h.logger.Warn("telegram sendChatAction failed", "chat_id", chatID, "action", action, "err", err)
 	}
 }
 
@@ -1143,7 +1392,7 @@ func welcomeText(city, lang string) string {
 	}, "\n")
 }
 
-func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFilter, tab string) *models.InlineKeyboardMarkup {
+func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFilter, tab, sortBy string) *models.InlineKeyboardMarkup {
 	offers, digitals := FilterResultByLang(res, langFilter)
 	var rows [][]models.InlineKeyboardButton
 
@@ -1160,6 +1409,11 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 				CallbackData: fmt.Sprintf("list:l:%s:a", sid),
 			}})
 		}
+		if len(res.Offers) == 0 {
+			if fbRow := fallbackStoreButtons(res.Query); len(fbRow) > 0 {
+				rows = append(rows, fbRow)
+			}
+		}
 		if len(res.FailedSources) > 0 {
 			rows = append(rows, []models.InlineKeyboardButton{{
 				Text:         "Повторить поиск",
@@ -1173,6 +1427,7 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 	}
 
 	tab = normalizeSearchTab(tab, len(offers), len(digitals))
+	sortBy = normalizeSortBy(sortBy)
 	if tab == TabDigital {
 		limit := min(len(digitals), 6)
 		indices := make([]int, 0, limit)
@@ -1181,10 +1436,11 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 		}
 		rows = append(rows, buildCompactNumberRows("pick:d", sid, indices)...)
 	} else {
-		limit := min(len(offers), 6)
+		sortedOffers := SortOffers(offers, sortBy)
+		limit := min(len(sortedOffers), 6)
 		indices := make([]int, 0, limit)
 		for i := 0; i < limit; i++ {
-			indices = append(indices, offers[i].Index)
+			indices = append(indices, sortedOffers[i].Index)
 		}
 		rows = append(rows, buildCompactNumberRows("pick:o", sid, indices)...)
 	}
@@ -1230,6 +1486,26 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 	}
 	rows = append(rows, filterRow)
 
+	if tab == TabOffers && len(offers) > 1 {
+		if sortBy == SortPrice {
+			rows = append(rows, []models.InlineKeyboardButton{{
+				Text:         "По релевантности",
+				CallbackData: fmt.Sprintf("list:s:%s:%s", sid, SortRelevance),
+			}})
+		} else {
+			rows = append(rows, []models.InlineKeyboardButton{{
+				Text:         "Сначала дешёвые",
+				CallbackData: fmt.Sprintf("list:s:%s:%s", sid, SortPrice),
+			}})
+		}
+	}
+
+	if len(res.Offers) == 0 {
+		if fbRow := fallbackStoreButtons(res.Query); len(fbRow) > 0 {
+			rows = append(rows, fbRow)
+		}
+	}
+
 	if len(res.FailedSources) > 0 {
 		rows = append(rows, []models.InlineKeyboardButton{{
 			Text:         "Повторить поиск",
@@ -1238,6 +1514,19 @@ func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFil
 	}
 
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func fallbackStoreButtons(query string) []models.InlineKeyboardButton {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil
+	}
+	q := url.QueryEscape(trimmed)
+	return []models.InlineKeyboardButton{
+		{Text: "OZ.by ↗", URL: "https://oz.by/search/?q=" + q},
+		{Text: "Wildberries ↗", URL: "https://www.wildberries.by/catalog/0/search.aspx?search=" + q},
+		{Text: "Литрес ↗", URL: "https://www.litres.ru/search/?q=" + q},
+	}
 }
 
 func buildCompactNumberRows(prefix, sid string, indices []int) [][]models.InlineKeyboardButton {
@@ -1321,21 +1610,22 @@ func offerDetailKeyboard(sid string, offer domain.BookOffer, offerIdx int, cityF
 func digitalDetailKeyboard(sid string, d domain.DigitalBook, digIdx int) *models.InlineKeyboardMarkup {
 	var rows [][]models.InlineKeyboardButton
 
-	var dlRow []models.InlineKeyboardButton
-	if isSafeHTTPURL(d.PDFURL) {
-		dlRow = append(dlRow, models.InlineKeyboardButton{Text: "Скачать PDF ↗", URL: d.PDFURL})
-	}
 	if isSafeHTTPURL(d.EPUBURL) {
-		dlRow = append(dlRow, models.InlineKeyboardButton{Text: "Скачать EPUB ↗", URL: d.EPUBURL})
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: "Получить EPUB в чат", CallbackData: fmt.Sprintf("dl:e:%s:%d", sid, digIdx)},
+			{Text: "Открыть ссылку ↗", URL: d.EPUBURL},
+		})
 	}
-	if len(dlRow) > 0 {
-		rows = append(rows, dlRow)
+
+	var extraRow []models.InlineKeyboardButton
+	if isSafeHTTPURL(d.PDFURL) {
+		extraRow = append(extraRow, models.InlineKeyboardButton{Text: "Скачать PDF ↗", URL: d.PDFURL})
 	}
 	if isSafeHTTPURL(d.ReaderURL) {
-		rows = append(rows, []models.InlineKeyboardButton{{
-			Text: "Читать онлайн ↗",
-			URL:  d.ReaderURL,
-		}})
+		extraRow = append(extraRow, models.InlineKeyboardButton{Text: "Читать онлайн ↗", URL: d.ReaderURL})
+	}
+	if len(extraRow) > 0 {
+		rows = append(rows, extraRow)
 	}
 
 	rows = append(rows, []models.InlineKeyboardButton{

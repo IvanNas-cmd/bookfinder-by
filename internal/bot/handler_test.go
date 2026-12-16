@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,16 +165,18 @@ func (f stubFinderFunc) Search(ctx context.Context, query string) (domain.Search
 }
 
 type tgAPICall struct {
-	Method          string
-	ChatID          string
-	MessageID       string
-	Text            string
-	Caption         string
-	ReplyMarkup     string
-	CallbackQueryID string
-	AnswerText      string
-	ShowAlert       string
-	Action          string
+	Method           string
+	ChatID           string
+	MessageID        string
+	Text             string
+	Caption          string
+	ReplyMarkup      string
+	CallbackQueryID  string
+	AnswerText       string
+	ShowAlert        string
+	Action           string
+	DocumentFilename string
+	DocumentSize     int64
 }
 
 type fakeTGServer struct {
@@ -206,6 +210,12 @@ func newFakeTGServer(t *testing.T) *fakeTGServer {
 			AnswerText:      r.FormValue("text"),
 			ShowAlert:       r.FormValue("show_alert"),
 			Action:          r.FormValue("action"),
+		}
+		if r.MultipartForm != nil {
+			if files := r.MultipartForm.File["document"]; len(files) > 0 {
+				call.DocumentFilename = files[0].Filename
+				call.DocumentSize = files[0].Size
+			}
 		}
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
@@ -291,17 +301,22 @@ func TestCallbackDataWithin64Bytes(t *testing.T) {
 		FailedSources: []string{"belkniga"},
 		Offers: []domain.BookOffer{
 			{Source: "belkniga", Title: "Идиот", Language: domain.LangRU, PriceBYN: "20.00", URL: "https://belkniga.by/1"},
+			{Source: "officeton", Title: "Идиот (2)", Language: domain.LangRU, PriceBYN: "15.00", URL: "https://officetonmarket.by/2"},
 		},
 		Digital: []domain.DigitalBook{
 			{Source: "wikisource.ru", Title: "Идиот", Language: "ru", EPUBURL: "https://ws-export.wmcloud.org/tool/book.php", ReaderURL: "https://ru.wikisource.org/wiki/1"},
 		},
 	}
 
-	assertKeyboardCallbacksValid(t, "searchListOffersTab", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers))
-	assertKeyboardCallbacksValid(t, "searchListDigitalTab", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabDigital))
+	assertKeyboardCallbacksValid(t, "searchListOffersRel", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers, SortRelevance))
+	assertKeyboardCallbacksValid(t, "searchListOffersPrice", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers, SortPrice))
+	assertKeyboardCallbacksValid(t, "searchListDigitalTab", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabDigital, SortRelevance))
 	assertKeyboardCallbacksValid(t, "searchListENEmpty", searchListKeyboard(sid, domain.SearchResult{
 		Query: "Идиот", Offers: res.Offers, FailedSources: []string{"chitatel"},
-	}, domain.CityMinsk, domain.LangEN, TabOffers))
+	}, domain.CityMinsk, domain.LangEN, TabOffers, SortRelevance))
+	assertKeyboardCallbacksValid(t, "searchListAllEmptyFallback", searchListKeyboard(sid, domain.SearchResult{
+		Query: "Несуществующая книга", FailedSources: []string{"chitatel"},
+	}, domain.CityMinsk, domain.LangAll, TabOffers, SortRelevance))
 	assertKeyboardCallbacksValid(t, "offerDetailWorstCase", offerDetailKeyboard(sid, res.Offers[0], 999999, domain.CityMinsk, true, true, math.MaxInt64))
 	assertKeyboardCallbacksValid(t, "digitalDetail", digitalDetailKeyboard(sid, res.Digital[0], 999999))
 	assertKeyboardCallbacksValid(t, "startKeyboard", startKeyboard(domain.CityMinsk, domain.LangAll))
@@ -692,7 +707,7 @@ func TestTabSwitchingAndDigitalURLButtons(t *testing.T) {
 	sid := h.saveSession(1, res)
 
 	// 1. Default search list keyboard sits on Offers tab and offers compact [1], [2] + tab switchers.
-	offersKB := searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers)
+	offersKB := searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabOffers, SortRelevance)
 	assertKeyboardCallbacksValid(t, "offersKB", offersKB)
 	if len(offersKB.InlineKeyboard[0]) != 2 || offersKB.InlineKeyboard[0][0].Text != "1" || offersKB.InlineKeyboard[0][1].CallbackData != "pick:o:"+sid+":1" {
 		t.Fatalf("expected compact [1] [2] offer buttons, got %+v", offersKB.InlineKeyboard[0])
@@ -720,7 +735,7 @@ func TestTabSwitchingAndDigitalURLButtons(t *testing.T) {
 		t.Fatalf("expected active digital tab keyboard, got markup=%s", edits[0].ReplyMarkup)
 	}
 
-	// 3. Pick digital card -> shows PDF, EPUB, Reader native URL buttons and Back to digital tab.
+	// 3. Pick digital card -> shows EPUB download button, direct URL buttons, and Back to digital tab.
 	h.handlePickCallback(context.Background(), tg.bot, &models.Update{
 		CallbackQuery: &models.CallbackQuery{
 			ID:   "cb-dig",
@@ -733,7 +748,7 @@ func TestTabSwitchingAndDigitalURLButtons(t *testing.T) {
 	})
 	edits = tg.callsFor("editMessageText")
 	cardEdit := edits[len(edits)-1]
-	for _, want := range []string{"Скачать PDF ↗", "Скачать EPUB ↗", "Читать онлайн ↗", `"list:b:` + sid + `:0:d"`} {
+	for _, want := range []string{"Получить EPUB в чат", `"dl:e:` + sid + `:0"`, "Открыть ссылку ↗", "Скачать PDF ↗", "Читать онлайн ↗", `"list:b:` + sid + `:0:d"`} {
 		if !strings.Contains(cardEdit.ReplyMarkup, want) {
 			t.Fatalf("expected %q in digital detail markup, got %s", want, cardEdit.ReplyMarkup)
 		}
@@ -765,4 +780,313 @@ func TestTabSwitchingAndDigitalURLButtons(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestHandleDownloadEPUB(t *testing.T) {
+	t.Run("success sends sanitized document with upload action", func(t *testing.T) {
+		payload := append([]byte{0x50, 0x4B, 0x03, 0x04}, []byte("mimetypeapplication/epub+zip")...)
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/epub+zip")
+			_, _ = w.Write(payload)
+		}))
+		defer src.Close()
+
+		tg := newFakeTGServer(t)
+		h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.httpClient = src.Client()
+
+		sid := h.saveSession(1, domain.SearchResult{
+			Query: "1984",
+			Digital: []domain.DigitalBook{{
+				Source:  "gutenberg",
+				Title:   `Книга «1984: /Classic*»`,
+				Author:  "George Orwell",
+				EPUBURL: src.URL + "/book.epub",
+			}},
+		})
+
+		h.handleDownloadCallback(context.Background(), tg.bot, &models.Update{
+			CallbackQuery: &models.CallbackQuery{
+				ID:   "cb-dl-ok",
+				From: models.User{ID: 1},
+				Data: "dl:e:" + sid + ":0",
+				Message: models.MaybeInaccessibleMessage{
+					Message: &models.Message{ID: 10, Chat: models.Chat{ID: 100}},
+				},
+			},
+		})
+
+		answers := tg.callsFor("answerCallbackQuery")
+		if len(answers) != 1 || answers[0].AnswerText != "Загружаю EPUB…" {
+			t.Fatalf("expected immediate loading callback answer, got %+v", answers)
+		}
+		actions := tg.callsFor("sendChatAction")
+		if len(actions) != 1 || actions[0].Action != string(models.ChatActionUploadDocument) {
+			t.Fatalf("expected upload_document chat action, got %+v", actions)
+		}
+		docs := tg.callsFor("sendDocument")
+		if len(docs) != 1 {
+			t.Fatalf("expected 1 sendDocument call, got %d", len(docs))
+		}
+		if docs[0].DocumentFilename != "1984 Classic.epub" {
+			t.Fatalf("unexpected sanitized filename %q", docs[0].DocumentFilename)
+		}
+		if docs[0].DocumentSize != int64(len(payload)) {
+			t.Fatalf("unexpected uploaded size %d, want %d", docs[0].DocumentSize, len(payload))
+		}
+	})
+
+	t.Run("exceeds size limit falls back to browser link", func(t *testing.T) {
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/epub+zip")
+			big := append([]byte{0x50, 0x4B, 0x03, 0x04}, bytes.Repeat([]byte("A"), 2048)...)
+			_, _ = w.Write(big)
+		}))
+		defer src.Close()
+
+		tg := newFakeTGServer(t)
+		h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.httpClient = src.Client()
+		h.epubMaxBytes = 1024
+
+		epubURL := src.URL + "/huge.epub"
+		sid := h.saveSession(1, domain.SearchResult{
+			Query:   "War and Peace",
+			Digital: []domain.DigitalBook{{Source: "gutenberg", Title: "War and Peace", EPUBURL: epubURL}},
+		})
+
+		h.handleDownloadCallback(context.Background(), tg.bot, &models.Update{
+			CallbackQuery: &models.CallbackQuery{
+				ID:   "cb-dl-big",
+				From: models.User{ID: 1},
+				Data: "dl:e:" + sid + ":0",
+				Message: models.MaybeInaccessibleMessage{
+					Message: &models.Message{ID: 11, Chat: models.Chat{ID: 100}},
+				},
+			},
+		})
+
+		if docs := tg.callsFor("sendDocument"); len(docs) != 0 {
+			t.Fatalf("did not expect sendDocument for oversized file, got %+v", docs)
+		}
+		msgs := tg.callsFor("sendMessage")
+		if len(msgs) != 1 || !strings.Contains(msgs[0].Text, "больше лимита") || !strings.Contains(msgs[0].Text, epubURL) || !strings.Contains(msgs[0].ReplyMarkup, epubURL) {
+			t.Fatalf("expected size limit fallback with URL, got %+v", msgs)
+		}
+	})
+
+	t.Run("HTML instead of ZIP/EPUB rejected with fallback link", func(t *testing.T) {
+		for _, ct := range []string{"text/html; charset=utf-8", "application/epub+zip"} {
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", ct)
+				_, _ = w.Write([]byte("<!DOCTYPE html><html><body>Rate limited</body></html>"))
+			}))
+
+			tg := newFakeTGServer(t)
+			h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+			h.httpClient = src.Client()
+
+			epubURL := src.URL + "/error.epub"
+			sid := h.saveSession(1, domain.SearchResult{
+				Query:   "Idiot",
+				Digital: []domain.DigitalBook{{Source: "archive.org", Title: "Idiot", EPUBURL: epubURL}},
+			})
+
+			h.handleDownloadCallback(context.Background(), tg.bot, &models.Update{
+				CallbackQuery: &models.CallbackQuery{
+					ID:   "cb-dl-html",
+					From: models.User{ID: 1},
+					Data: "dl:e:" + sid + ":0",
+					Message: models.MaybeInaccessibleMessage{
+						Message: &models.Message{ID: 12, Chat: models.Chat{ID: 100}},
+					},
+				},
+			})
+			src.Close()
+
+			if docs := tg.callsFor("sendDocument"); len(docs) != 0 {
+				t.Fatalf("ct=%q: did not expect HTML payload sent as EPUB document", ct)
+			}
+			msgs := tg.callsFor("sendMessage")
+			if len(msgs) != 1 || !strings.Contains(msgs[0].Text, "веб-страницу") || !strings.Contains(msgs[0].ReplyMarkup, epubURL) {
+				t.Fatalf("ct=%q: expected invalid format fallback message, got %+v", ct, msgs)
+			}
+		}
+	})
+
+	t.Run("timeout falls back to browser link", func(t *testing.T) {
+		done := make(chan struct{})
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-done:
+			}
+		}))
+		defer close(done)
+		defer src.Close()
+
+		tg := newFakeTGServer(t)
+		h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.httpClient = src.Client()
+		h.epubTimeout = 40 * time.Millisecond
+
+		epubURL := src.URL + "/slow.epub"
+		sid := h.saveSession(1, domain.SearchResult{
+			Query:   "Slow Book",
+			Digital: []domain.DigitalBook{{Source: "wikisource.ru", Title: "Slow Book", EPUBURL: epubURL}},
+		})
+
+		h.handleDownloadCallback(context.Background(), tg.bot, &models.Update{
+			CallbackQuery: &models.CallbackQuery{
+				ID:   "cb-dl-timeout",
+				From: models.User{ID: 1},
+				Data: "dl:e:" + sid + ":0",
+				Message: models.MaybeInaccessibleMessage{
+					Message: &models.Message{ID: 13, Chat: models.Chat{ID: 100}},
+				},
+			},
+		})
+
+		if docs := tg.callsFor("sendDocument"); len(docs) != 0 {
+			t.Fatalf("did not expect sendDocument on timeout")
+		}
+		msgs := tg.callsFor("sendMessage")
+		if len(msgs) != 1 || !strings.Contains(msgs[0].Text, "не успела отдать") || !strings.Contains(msgs[0].ReplyMarkup, epubURL) {
+			t.Fatalf("expected timeout fallback message, got %+v", msgs)
+		}
+	})
+}
+
+func TestPriceSort_PreservedAcrossCityLangAndBack(t *testing.T) {
+	tg := newFakeTGServer(t)
+	h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	res := domain.SearchResult{
+		Query: "Мастер и Маргарита",
+		Offers: []domain.BookOffer{
+			{Source: "belkniga", Title: "Дорогое издание", PriceBYN: "29.00", URL: "https://b/0", Language: domain.LangRU},
+			{Source: "chitatel", Title: "Без цены", PriceBYN: "", URL: "https://c/1", Language: domain.LangRU},
+			{Source: "officeton", Title: "Дешевое издание", PriceBYN: "15.00", URL: "https://o/2", Language: domain.LangRU},
+		},
+	}
+	sid := h.saveSession(1, res)
+
+	msg := &models.Message{ID: 70, Chat: models.Chat{ID: 100}}
+	clickList := func(id, data string) tgAPICall {
+		h.handleListCallback(context.Background(), tg.bot, &models.Update{
+			CallbackQuery: &models.CallbackQuery{
+				ID:      id,
+				From:    models.User{ID: 1},
+				Data:    data,
+				Message: models.MaybeInaccessibleMessage{Message: msg},
+			},
+		})
+		edits := tg.callsFor("editMessageText")
+		return edits[len(edits)-1]
+	}
+
+	// 1. Enable price sort -> cheapest (origIdx=2) becomes button #1.
+	ed := clickList("cb-sort-p", "list:s:"+sid+":"+SortPrice)
+	if !strings.Contains(ed.Text, "сначала дешёвые") {
+		t.Fatalf("expected header to show price sort mode, got:\n%s", ed.Text)
+	}
+	if strings.Index(ed.Text, "Дешевое издание") > strings.Index(ed.Text, "Дорогое издание") ||
+		strings.Index(ed.Text, "Дорогое издание") > strings.Index(ed.Text, "Без цены") {
+		t.Fatalf("expected ascending price with missing last, got:\n%s", ed.Text)
+	}
+	if !strings.Contains(ed.ReplyMarkup, `"pick:o:`+sid+`:2"`) || !strings.Contains(ed.ReplyMarkup, "По релевантности") {
+		t.Fatalf("expected cheapest offer picked first and toggle button flipped, got markup=%s", ed.ReplyMarkup)
+	}
+	// Verify button text "1" specifically maps to origIdx 2 before origIdx 0.
+	if idxCheap, idxExp := strings.Index(ed.ReplyMarkup, `"pick:o:`+sid+`:2"`), strings.Index(ed.ReplyMarkup, `"pick:o:`+sid+`:0"`); idxCheap < 0 || idxExp < 0 || idxCheap > idxExp {
+		t.Fatalf("expected button 1 -> origIdx 2 before button 2 -> origIdx 0, got %s", ed.ReplyMarkup)
+	}
+
+	// 2. City toggle preserves price sort.
+	ed = clickList("cb-city", "list:c:"+sid+":b")
+	if !strings.Contains(ed.Text, "сначала дешёвые") || strings.Index(ed.Text, "Дешевое издание") > strings.Index(ed.Text, "Дорогое издание") {
+		t.Fatalf("expected price sort preserved after city toggle, got:\n%s", ed.Text)
+	}
+
+	// 3. Language toggle preserves price sort.
+	ed = clickList("cb-lang", "list:l:"+sid+":a")
+	if !strings.Contains(ed.Text, "сначала дешёвые") {
+		t.Fatalf("expected price sort preserved after lang toggle, got:\n%s", ed.Text)
+	}
+
+	// 4. Back from detail card preserves price sort.
+	ed = clickList("cb-back", "list:b:"+sid+":0:o")
+	if !strings.Contains(ed.Text, "сначала дешёвые") || strings.Index(ed.Text, "Дешевое издание") > strings.Index(ed.Text, "Дорогое издание") {
+		t.Fatalf("expected price sort preserved on back-to-list, got:\n%s", ed.Text)
+	}
+
+	// 5. Switch back to relevance.
+	ed = clickList("cb-sort-r", "list:s:"+sid+":"+SortRelevance)
+	if strings.Contains(ed.Text, "сначала дешёвые") || !strings.Contains(ed.ReplyMarkup, "Сначала дешёвые") {
+		t.Fatalf("expected relevance sort restored, got text=%s markup=%s", ed.Text, ed.ReplyMarkup)
+	}
+}
+
+func TestFallbackStoreButtons(t *testing.T) {
+	const sid = "deadbeef"
+
+	t.Run("empty offers and digitals includes OZ, Wildberries, Litres URLs", func(t *testing.T) {
+		query := "Гарри Поттер & Философский камень"
+		kb := searchListKeyboard(sid, domain.SearchResult{Query: query}, domain.CityMinsk, domain.LangAll, TabOffers, SortRelevance)
+		assertKeyboardCallbacksValid(t, "emptyFallback", kb)
+		if kb == nil || len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 3 {
+			t.Fatalf("expected single 3-button fallback row, got %+v", kb)
+		}
+		escaped := url.QueryEscape(query)
+		row := kb.InlineKeyboard[0]
+		want := []struct {
+			text string
+			url  string
+		}{
+			{"OZ.by ↗", "https://oz.by/search/?q=" + escaped},
+			{"Wildberries ↗", "https://www.wildberries.by/catalog/0/search.aspx?search=" + escaped},
+			{"Литрес ↗", "https://www.litres.ru/search/?q=" + escaped},
+		}
+		for i, w := range want {
+			if row[i].Text != w.text || row[i].URL != w.url || row[i].CallbackData != "" {
+				t.Fatalf("fallback[%d] = %+v, want text=%q url=%q", i, row[i], w.text, w.url)
+			}
+		}
+	})
+
+	t.Run("omitted when offers exist but hidden by EN filter", func(t *testing.T) {
+		res := domain.SearchResult{
+			Query:  "Идиот",
+			Offers: []domain.BookOffer{{Source: "belkniga", Title: "Идиот", Language: domain.LangRU}},
+		}
+		kb := searchListKeyboard(sid, res, domain.CityMinsk, domain.LangEN, TabOffers, SortRelevance)
+		assertKeyboardCallbacksValid(t, "enHidden", kb)
+		for _, row := range kb.InlineKeyboard {
+			for _, btn := range row {
+				if strings.Contains(btn.URL, "oz.by") || strings.Contains(btn.URL, "wildberries.by") {
+					t.Fatalf("did not expect fallback store URL when EN filter hid offers, got %+v", btn)
+				}
+			}
+		}
+	})
+
+	t.Run("included on digital-only results when store offers are empty", func(t *testing.T) {
+		res := domain.SearchResult{
+			Query:   "Crime and Punishment",
+			Digital: []domain.DigitalBook{{Source: "gutenberg", Title: "Crime and Punishment", Language: "en"}},
+		}
+		kb := searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll, TabDigital, SortRelevance)
+		assertKeyboardCallbacksValid(t, "digitalOnlyFallback", kb)
+		foundOZ := false
+		for _, row := range kb.InlineKeyboard {
+			for _, btn := range row {
+				if btn.Text == "OZ.by ↗" && strings.Contains(btn.URL, "Crime+and+Punishment") {
+					foundOZ = true
+				}
+			}
+		}
+		if !foundOZ {
+			t.Fatalf("expected fallback store buttons when Offers is empty on digital-only results, got %+v", kb.InlineKeyboard)
+		}
+	})
 }

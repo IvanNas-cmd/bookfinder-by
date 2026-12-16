@@ -3,7 +3,10 @@ package bot
 import (
 	"fmt"
 	"html"
+	"math"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -88,7 +91,81 @@ func isEnglishDigital(rawLang string) bool {
 const (
 	TabOffers  = "o"
 	TabDigital = "d"
+
+	SortRelevance = "r"
+	SortPrice     = "p"
 )
+
+func normalizeSortBy(sortBy string) string {
+	if sortBy == SortPrice {
+		return SortPrice
+	}
+	return SortRelevance
+}
+
+func parseOfferPrice(raw string) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	s = strings.ReplaceAll(s, "\u00a0", "")
+	s = strings.ReplaceAll(s, " ", "")
+	s = strings.ReplaceAll(s, ",", ".")
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// SortOffers orders indexed offers by relevance (default) or ascending price (>0 first, missing/<=0 last).
+func SortOffers(offers []IndexedOffer, sortBy string) []IndexedOffer {
+	if normalizeSortBy(sortBy) != SortPrice || len(offers) < 2 {
+		return offers
+	}
+	out := make([]IndexedOffer, len(offers))
+	copy(out, offers)
+	sort.SliceStable(out, func(i, j int) bool {
+		pi, okI := parseOfferPrice(out[i].Offer.PriceBYN)
+		pj, okJ := parseOfferPrice(out[j].Offer.PriceBYN)
+		if okI && okJ {
+			return pi < pj
+		}
+		if okI != okJ {
+			return okI
+		}
+		return false
+	})
+	return out
+}
+
+func sanitizeEPUBFilename(title string) string {
+	name := cleanDisplayTitle(title)
+	if strings.HasSuffix(strings.ToLower(name), ".epub") {
+		name = strings.TrimSpace(name[:len(name)-len(".epub")])
+	}
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+			return ' '
+		default:
+			return r
+		}
+	}, name)
+	name = strings.Join(strings.Fields(name), " ")
+	name = strings.Trim(name, ". ")
+	if runes := []rune(name); len(runes) > 60 {
+		name = strings.TrimSpace(string(runes[:60]))
+		name = strings.Trim(name, ". ")
+	}
+	if name == "" {
+		name = "book"
+	}
+	return name + ".epub"
+}
 
 // DefaultSearchTab selects "Магазины" unless only free digital editions matched.
 func DefaultSearchTab(res domain.SearchResult, langFilter string) string {
@@ -249,21 +326,35 @@ func FormatSearchList(res domain.SearchResult, cityFilter, langFilter string) st
 	return FormatSearchListTab(res, cityFilter, langFilter, DefaultSearchTab(res, langFilter))
 }
 
-// FormatSearchListTab renders Step 1 for the active tab ("Магазины" or "Бесплатно").
+// FormatSearchListTab renders Step 1 for the active tab ("Магазины" or "Бесплатно") sorted by relevance.
 func FormatSearchListTab(res domain.SearchResult, cityFilter, langFilter, tab string) string {
+	return FormatSearchListView(res, cityFilter, langFilter, tab, SortRelevance)
+}
+
+// FormatSearchListView renders Step 1 for the active tab and sort order.
+func FormatSearchListView(res domain.SearchResult, cityFilter, langFilter, tab, sortBy string) string {
 	var b strings.Builder
+
+	offers, digitals := FilterResultByLang(res, langFilter)
+	sortBy = normalizeSortBy(sortBy)
+	activeTab := ""
+	if len(offers) > 0 || len(digitals) > 0 {
+		activeTab = normalizeSearchTab(tab, len(offers), len(digitals))
+	}
 
 	fmt.Fprintf(&b, "<b>%s</b>\n", html.EscapeString(res.Query))
 	if fb := strings.TrimSpace(res.FallbackQuery); fb != "" {
 		fmt.Fprintf(&b, "<i>Показаны результаты для похожего запроса: «%s»</i>\n", html.EscapeString(fb))
 	}
 	fmt.Fprintf(&b, "<i>%s · %s</i>", cityLabel(cityFilter), langFilterLabel(langFilter))
+	if len(offers) > 0 && activeTab == TabOffers && sortBy == SortPrice {
+		b.WriteString(" · <i>сначала дешёвые</i>")
+	}
 	if res.FromCache {
 		b.WriteString(" · <i>из кэша</i>")
 	}
 	b.WriteString("\n\n")
 
-	offers, digitals := FilterResultByLang(res, langFilter)
 	if len(offers) == 0 && len(digitals) == 0 {
 		if langFilter == domain.LangEN && (len(res.Offers) > 0 || len(res.Digital) > 0) {
 			totalOther := len(res.Offers) + len(res.Digital)
@@ -284,8 +375,7 @@ func FormatSearchListTab(res domain.SearchResult, cityFilter, langFilter, tab st
 		return b.String()
 	}
 
-	tab = normalizeSearchTab(tab, len(offers), len(digitals))
-	if tab == TabDigital {
+	if activeTab == TabDigital {
 		if len(offers) > 0 {
 			fmt.Fprintf(&b, "<b>Бесплатно (%d)</b> · <i>Магазины: %d</i>\n\n", len(digitals), len(offers))
 		} else {
@@ -318,13 +408,14 @@ func FormatSearchListTab(res domain.SearchResult, cityFilter, langFilter, tab st
 			fmt.Fprintf(&b, "<i>Показаны 6 из %d изданий</i>\n", len(digitals))
 		}
 	} else {
+		sortedOffers := SortOffers(offers, sortBy)
 		if len(digitals) > 0 {
-			fmt.Fprintf(&b, "<b>В магазинах (%d)</b> · <i>Бесплатно: %d</i>\n\n", len(offers), len(digitals))
+			fmt.Fprintf(&b, "<b>В магазинах (%d)</b> · <i>Бесплатно: %d</i>\n\n", len(sortedOffers), len(digitals))
 		} else {
-			fmt.Fprintf(&b, "<b>В магазинах (%d)</b>\n\n", len(offers))
+			fmt.Fprintf(&b, "<b>В магазинах (%d)</b>\n\n", len(sortedOffers))
 		}
 		num := 0
-		for _, io := range offers {
+		for _, io := range sortedOffers {
 			if num >= 6 {
 				break
 			}
@@ -349,8 +440,8 @@ func FormatSearchListTab(res domain.SearchResult, cityFilter, langFilter, tab st
 				html.EscapeString(SourceLabel(o.Source)), stockPart,
 			)
 		}
-		if len(offers) > 6 {
-			fmt.Fprintf(&b, "<i>Показаны 6 из %d изданий</i>\n", len(offers))
+		if len(sortedOffers) > 6 {
+			fmt.Fprintf(&b, "<i>Показаны 6 из %d изданий</i>\n", len(sortedOffers))
 		}
 	}
 

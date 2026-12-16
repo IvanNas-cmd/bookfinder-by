@@ -359,3 +359,89 @@ func TestFormatFavoritesList_EnforcesTelegram4096Limit(t *testing.T) {
 		t.Fatalf("expected footer count in favorites output, got:\n%s", text)
 	}
 }
+
+func TestSortOffers_PriceAscendingAndMissingLast(t *testing.T) {
+	input := []IndexedOffer{
+		{Index: 0, Offer: domain.BookOffer{Source: "belkniga", Title: "Book 35", PriceBYN: "35.00"}},
+		{Index: 1, Offer: domain.BookOffer{Source: "chitatel", Title: "No Price"}},
+		{Index: 2, Offer: domain.BookOffer{Source: "officeton", Title: "Book 12.50 A", PriceBYN: "12,50"}},
+		{Index: 3, Offer: domain.BookOffer{Source: "belkniga", Title: "Zero Price", PriceBYN: "0"}},
+		{Index: 4, Offer: domain.BookOffer{Source: "bukvaeshka", Title: "Book 12.50 B", PriceBYN: "12.50"}},
+		{Index: 5, Offer: domain.BookOffer{Source: "chitatel", Title: "Book 19.90", PriceBYN: "19.90"}},
+		{Index: 6, Offer: domain.BookOffer{Source: "belkniga", Title: "Neg Price", PriceBYN: "-5"}},
+	}
+
+	rel := SortOffers(input, SortRelevance)
+	if len(rel) != len(input) || rel[0].Index != 0 || rel[1].Index != 1 {
+		t.Fatalf("expected SortRelevance to preserve original order, got %+v", rel)
+	}
+
+	sorted := SortOffers(input, SortPrice)
+	wantOrder := []int{2, 4, 5, 0, 1, 3, 6}
+	if len(sorted) != len(wantOrder) {
+		t.Fatalf("unexpected sorted length %d", len(sorted))
+	}
+	for i, wantIdx := range wantOrder {
+		if sorted[i].Index != wantIdx {
+			t.Fatalf("sorted[%d].Index = %d, want %d (full=%+v)", i, sorted[i].Index, wantIdx, sorted)
+		}
+	}
+
+	res := domain.SearchResult{
+		Query: "Книга",
+		Offers: []domain.BookOffer{
+			input[0].Offer,
+			input[2].Offer,
+		},
+	}
+	view := FormatSearchListView(res, domain.CityMinsk, domain.LangAll, TabOffers, SortPrice)
+	if !strings.Contains(view, "сначала дешёвые") {
+		t.Fatalf("expected price sort badge in header, got:\n%s", view)
+	}
+	idxFirst := strings.Index(view, "Book 12.50 A")
+	idxSecond := strings.Index(view, "Book 35")
+	if idxFirst < 0 || idxSecond < 0 || idxFirst > idxSecond {
+		t.Fatalf("expected cheapest offer rendered first, got:\n%s", view)
+	}
+}
+
+func TestSanitizeEPUBFilename(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "strips store boilerplate",
+			in:   `Книга «Преступление и наказание»`,
+			want: "Преступление и наказание.epub",
+		},
+		{
+			name: "replaces forbidden chars and control runes",
+			in:   "War: \"Peace\" / <Part\\1>*?|\nTest",
+			want: "War Peace Part 1 Test.epub",
+		},
+		{
+			name: "avoids double epub extension",
+			in:   "1984.EPUB",
+			want: "1984.epub",
+		},
+		{
+			name: "empty or punctuation falls back to book.epub",
+			in:   `/:*?"<>|...`,
+			want: "book.epub",
+		},
+		{
+			name: "clamps overly long title",
+			in:   strings.Repeat("А", 80),
+			want: strings.Repeat("А", 60) + ".epub",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeEPUBFilename(tc.in); got != tc.want {
+				t.Fatalf("sanitizeEPUBFilename(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
