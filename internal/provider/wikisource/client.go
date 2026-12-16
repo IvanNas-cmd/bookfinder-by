@@ -44,11 +44,12 @@ type apiResponse struct {
 	} `json:"query"`
 }
 
-// Search queries ru.wikisource.org main namespace (ns=0) for public-domain works.
+// Search queries ru.wikisource.org main namespace (ns=0) for public-domain works,
+// filtering out encyclopedias, decrees, letters, and unrelated articles.
 func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook, error) {
 	u := fmt.Sprintf(
 		"%s/w/api.php?action=query&list=search&srsearch=%s&srnamespace=0&srlimit=%d&format=json",
-		c.baseURL, url.QueryEscape(query), c.maxResults+2,
+		c.baseURL, url.QueryEscape(query), 8,
 	)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -75,8 +76,7 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 	var out []domain.DigitalBook
 	for _, hit := range data.Query.Search {
 		title := strings.TrimSpace(hit.Title)
-		if title == "" || strings.Contains(title, "/") {
-			// Skip sub-chapters (e.g. "Преступление и наказание/Часть I/Глава I") to keep top-level work links.
+		if !isRelevantWorkTitle(query, title) {
 			continue
 		}
 		slug := strings.ReplaceAll(title, " ", "_")
@@ -95,4 +95,21 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 		}
 	}
 	return out, nil
+}
+
+func isRelevantWorkTitle(query, title string) bool {
+	if title == "" || strings.Contains(title, "/") {
+		return false
+	}
+	low := strings.ToLower(title)
+	for _, noise := range []string{
+		"эсбе/", "нэс/", "лентапедия/", "постановление ", "приказ ", "решение ",
+		"письмо к ", "(журнал", "библиография", "список ",
+	} {
+		if strings.Contains(low, noise) {
+			return false
+		}
+	}
+	m := domain.ComputeMatch(query, title, "")
+	return m.IsRelevant() && m.TitleMatches >= 1
 }

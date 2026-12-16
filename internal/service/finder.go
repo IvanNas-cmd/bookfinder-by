@@ -151,21 +151,15 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 	// Prioritize Minsk stores inside each offer so Minsk addresses always come first.
 	for i := range offers {
 		sort.SliceStable(offers[i].Stores, func(a, b int) bool {
+			if offers[i].Stores[a].InStock != offers[i].Stores[b].InStock {
+				return offers[i].Stores[a].InStock
+			}
 			return offers[i].Stores[a].IsMinsk() && !offers[i].Stores[b].IsMinsk()
 		})
 	}
-	// Sort offers by query relevance first (matching words in title), then by store availability.
-	queryWords := splitWords(query)
-	sort.SliceStable(offers, func(a, b int) bool {
-		sa := titleMatchScore(offers[a].Title, queryWords)
-		sb := titleMatchScore(offers[b].Title, queryWords)
-		if sa != sb {
-			return sa > sb
-		}
-		return len(offers[a].Stores) > len(offers[b].Stores)
-	})
 
-	digital = deduplicateDigital(digital)
+	offers = filterAndSortOffers(query, offers)
+	digital = filterAndSortDigital(query, deduplicateDigital(digital))
 	sort.Strings(failed)
 
 	res := domain.SearchResult{
@@ -205,28 +199,90 @@ func deduplicateDigital(in []domain.DigitalBook) []domain.DigitalBook {
 	return out
 }
 
-func splitWords(s string) []string {
-	raw := strings.Fields(strings.ToLower(s))
-	var out []string
-	for _, w := range raw {
-		w = strings.Trim(w, `.,!?:;«»"'()`)
-		if len([]rune(w)) >= 3 {
-			out = append(out, w)
+func filterAndSortOffers(query string, in []domain.BookOffer) []domain.BookOffer {
+	seen := make(map[string]struct{}, len(in))
+	type scored struct {
+		offer domain.BookOffer
+		score int
+	}
+	var kept []scored
+	latinQuery := domain.QueryHasLatin(query)
+
+	for _, o := range in {
+		key := o.Source + "|" + o.URL
+		if _, dup := seen[key]; dup && o.URL != "" {
+			continue
 		}
+		m := domain.ComputeMatch(query, o.Title, o.Author)
+		if !m.IsRelevant() {
+			continue
+		}
+		if o.URL != "" {
+			seen[key] = struct{}{}
+		}
+		if o.Language == "" {
+			o.Language = domain.DetectBookLanguage(o.Title, "")
+		}
+		score := m.Score()
+		if o.MinskStoresCount() > 0 {
+			score += 5
+		}
+		if latinQuery {
+			switch o.Language {
+			case domain.LangEN:
+				score += 8
+			case domain.LangBilingual:
+				score += 2
+			}
+		}
+		kept = append(kept, scored{offer: o, score: score})
+	}
+
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].score != kept[j].score {
+			return kept[i].score > kept[j].score
+		}
+		return kept[i].offer.MinskStoresCount() > kept[j].offer.MinskStoresCount()
+	})
+
+	out := make([]domain.BookOffer, len(kept))
+	for i := range kept {
+		out[i] = kept[i].offer
 	}
 	return out
 }
 
-func titleMatchScore(title string, queryWords []string) int {
-	if len(queryWords) == 0 {
-		return 0
+func filterAndSortDigital(query string, in []domain.DigitalBook) []domain.DigitalBook {
+	type scored struct {
+		book  domain.DigitalBook
+		score int
 	}
-	low := strings.ToLower(title)
-	score := 0
-	for _, w := range queryWords {
-		if strings.Contains(low, w) {
-			score++
+	var kept []scored
+	for _, b := range in {
+		m := domain.ComputeMatch(query, b.Title, b.Author)
+		if !m.IsRelevant() {
+			continue
 		}
+		score := m.Score()
+		if b.PDFURL != "" {
+			score += 3
+		}
+		if b.EPUBURL != "" {
+			score += 2
+		}
+		kept = append(kept, scored{book: b, score: score})
 	}
-	return score
+
+	sort.SliceStable(kept, func(i, j int) bool {
+		return kept[i].score > kept[j].score
+	})
+
+	if len(kept) > 4 {
+		kept = kept[:4]
+	}
+	out := make([]domain.DigitalBook, len(kept))
+	for i := range kept {
+		out[i] = kept[i].book
+	}
+	return out
 }

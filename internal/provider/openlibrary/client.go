@@ -37,14 +37,14 @@ func (c *Client) Name() string { return "openlibrary" }
 
 type olResponse struct {
 	Docs []struct {
-		Title          string   `json:"title"`
-		AuthorName     []string `json:"author_name"`
-		Key            string   `json:"key"`
-		CoverID        int      `json:"cover_i"`
-		IA             []string `json:"ia"`
-		HasFulltext    bool     `json:"has_fulltext"`
-		PublicScanB    bool     `json:"public_scan_b"`
-		Language       []string `json:"language"`
+		Title       string   `json:"title"`
+		AuthorName  []string `json:"author_name"`
+		Key         string   `json:"key"`
+		CoverID     int      `json:"cover_i"`
+		IA          []string `json:"ia"`
+		HasFulltext bool     `json:"has_fulltext"`
+		PublicScanB bool     `json:"public_scan_b"`
+		Language    []string `json:"language"`
 	} `json:"docs"`
 }
 
@@ -99,8 +99,14 @@ func (c *Client) searchOpenLibrary(ctx context.Context, query string) ([]domain.
 
 	var books []domain.DigitalBook
 	for _, d := range data.Docs {
-		// Only include books that actually have a readable/open-access version.
+		// Only include books that actually have a readable/open-access version and match the query.
 		if len(d.IA) == 0 && !d.PublicScanB {
+			continue
+		}
+		title := strings.TrimSpace(d.Title)
+		author := strings.Join(d.AuthorName, ", ")
+		m := domain.ComputeMatch(query, title, author)
+		if !m.IsRelevant() || m.TitleMatches == 0 {
 			continue
 		}
 		var coverURL string
@@ -113,8 +119,8 @@ func (c *Client) searchOpenLibrary(ctx context.Context, query string) ([]domain.
 		}
 		books = append(books, domain.DigitalBook{
 			Source:    "openlibrary",
-			Title:     strings.TrimSpace(d.Title),
-			Author:    strings.Join(d.AuthorName, ", "),
+			Title:     title,
+			Author:    author,
 			CoverURL:  coverURL,
 			ReaderURL: readerURL,
 			Language:  strings.Join(d.Language, ", "),
@@ -159,10 +165,16 @@ func (c *Client) searchGutendex(ctx context.Context, query string) ([]domain.Dig
 		if epub == "" && reader == "" {
 			continue
 		}
+		title := strings.TrimSpace(r.Title)
+		author := strings.Join(authors, ", ")
+		m := domain.ComputeMatch(query, title, author)
+		if !m.IsRelevant() || m.TitleMatches == 0 {
+			continue
+		}
 		books = append(books, domain.DigitalBook{
 			Source:    "gutendex",
-			Title:     strings.TrimSpace(r.Title),
-			Author:    strings.Join(authors, ", "),
+			Title:     title,
+			Author:    author,
 			EPUBURL:   epub,
 			ReaderURL: reader,
 			Language:  strings.Join(r.Languages, ", "),

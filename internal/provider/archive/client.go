@@ -54,10 +54,10 @@ type metadataResponse struct {
 
 // Search queries Internet Archive for open-access books and resolves direct PDF/EPUB links.
 func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook, error) {
-	q := fmt.Sprintf(`(%s) AND mediatype:texts`, query)
+	q := fmt.Sprintf(`title:(%s) AND mediatype:texts`, query)
 	u := fmt.Sprintf(
 		"%s/advancedsearch.php?q=%s&fl[]=identifier,title,creator,language&sort[]=downloads+desc&rows=%d&output=json",
-		c.baseURL, url.QueryEscape(q), c.maxResults,
+		c.baseURL, url.QueryEscape(q), 8,
 	)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -82,28 +82,69 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 		return nil, nil
 	}
 
-	books := make([]domain.DigitalBook, len(sr.Response.Docs))
+	type archiveDoc struct {
+		id     string
+		title  string
+		author string
+		lang   string
+	}
+	var filtered []archiveDoc
+	for _, doc := range sr.Response.Docs {
+		title := strings.TrimSpace(doc.Title)
+		author := stringifyField(doc.Creator)
+		if !isRelevantArchiveBook(query, title, author) {
+			continue
+		}
+		filtered = append(filtered, archiveDoc{
+			id:     doc.Identifier,
+			title:  title,
+			author: author,
+			lang:   stringifyField(doc.Language),
+		})
+		if len(filtered) >= c.maxResults {
+			break
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+
+	books := make([]domain.DigitalBook, len(filtered))
 	var wg sync.WaitGroup
-	for i, doc := range sr.Response.Docs {
+	for i, doc := range filtered {
 		wg.Add(1)
-		go func(idx int, id, title string, creator, lang any) {
+		go func(idx int, d archiveDoc) {
 			defer wg.Done()
 			b := domain.DigitalBook{
 				Source:    "archive.org",
-				Title:     strings.TrimSpace(title),
-				Author:    stringifyField(creator),
-				Language:  stringifyField(lang),
-				ReaderURL: fmt.Sprintf("%s/details/%s", c.baseURL, url.PathEscape(id)),
+				Title:     d.title,
+				Author:    d.author,
+				Language:  d.lang,
+				ReaderURL: fmt.Sprintf("%s/details/%s", c.baseURL, url.PathEscape(d.id)),
 			}
-			pdfURL, epubURL := c.fetchDownloadFormats(ctx, id)
+			pdfURL, epubURL := c.fetchDownloadFormats(ctx, d.id)
 			b.PDFURL = pdfURL
 			b.EPUBURL = epubURL
 			books[idx] = b
-		}(i, doc.Identifier, doc.Title, doc.Creator, doc.Language)
+		}(i, doc)
 	}
 	wg.Wait()
 
 	return books, nil
+}
+
+func isRelevantArchiveBook(query, title, author string) bool {
+	if title == "" {
+		return false
+	}
+	low := strings.ToLower(title)
+	for _, periodical := range []string{"financial times", "the times", "newspaper", "journal,"} {
+		if strings.Contains(low, periodical) {
+			return false
+		}
+	}
+	m := domain.ComputeMatch(query, title, author)
+	return m.IsRelevant() && m.TitleMatches >= 1
 }
 
 func (c *Client) fetchDownloadFormats(ctx context.Context, identifier string) (pdfURL, epubURL string) {

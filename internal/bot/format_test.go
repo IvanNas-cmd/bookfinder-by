@@ -34,81 +34,113 @@ func TestValidateQuery(t *testing.T) {
 	}
 }
 
-func TestFormatSearchResult_DeduplicatesStoresAndFormats(t *testing.T) {
+func TestFormatSearchList_TwoStepAndOriginalFilter(t *testing.T) {
+	res := domain.SearchResult{
+		Query: "The Great Gatsby",
+		Offers: []domain.BookOffer{
+			{
+				Source:   "officeton",
+				Title:    "The Great Gatsby",
+				Author:   "F. Scott Fitzgerald",
+				Language: domain.LangEN,
+				PriceBYN: "39.90",
+				URL:      "https://officetonmarket.by/1",
+				Stores: []domain.StoreStock{
+					{City: "Минск", Address: "пр-т Победителей, 9", InStock: true},
+				},
+			},
+			{
+				Source:   "belkniga",
+				Title:    "The Great Gatsby = Великий Гэтсби",
+				Language: domain.LangBilingual,
+				PriceBYN: "15.00",
+				URL:      "https://belkniga.by/2",
+			},
+		},
+		Digital: []domain.DigitalBook{{
+			Source:    "archive.org",
+			Title:     "The Great Gatsby",
+			Author:    "F. Scott Fitzgerald",
+			Language:  "eng",
+			PDFURL:    "https://archive.org/1.pdf",
+			ReaderURL: "https://archive.org/details/1",
+		}},
+	}
+
+	allMsg := FormatSearchList(res, domain.CityMinsk, domain.LangAll)
+	if !strings.Contains(allMsg, "Выбери нужное издание кнопкой ниже") {
+		t.Fatalf("expected 2-step selection prompt, got:\n%s", allMsg)
+	}
+	if !strings.Contains(allMsg, "Офистон Маркет") || !strings.Contains(allMsg, "Internet Archive") {
+		t.Fatalf("expected readable store and archive labels, got:\n%s", allMsg)
+	}
+
+	enOffers, enDigital := FilterResultByLang(res, domain.LangEN)
+	if len(enOffers) != 1 || enOffers[0].Index != 0 {
+		t.Fatalf("expected only original EN offer with preserved index 0, got %+v", enOffers)
+	}
+	if len(enDigital) != 1 {
+		t.Fatalf("expected EN digital edition retained, got %d", len(enDigital))
+	}
+}
+
+func TestFormatOfferDetail_IsolatedStoresPerEdition(t *testing.T) {
 	sharedStore := domain.StoreStock{
 		StoreName: "Светоч", City: "Минск", Address: "г. Минск, пр-т Победителей, 11", Availability: "Достаточно", InStock: true,
 	}
 	brestStore := domain.StoreStock{
 		StoreName: "Асвета", City: "Брест", Address: "г. Брест, пр. Машерова, 57", Availability: "Мало", InStock: true,
 	}
-	res := domain.SearchResult{
-		Query: "Мастер & Маргарита",
-		Offers: []domain.BookOffer{
-			{Source: "belkniga", Title: "Мастер & Маргарита (изд. 1)", PriceBYN: "17.47", URL: "https://belkniga.by/1/", Stores: []domain.StoreStock{sharedStore, brestStore}},
-			{Source: "belkniga", Title: "Мастер & Маргарита (изд. 2)", PriceBYN: "23.93", URL: "https://belkniga.by/2/", Stores: []domain.StoreStock{sharedStore}},
-		},
-		Digital: []domain.DigitalBook{{
-			Source:    "archive.org",
-			Title:     "Master and Margarita",
-			Author:    "M. Bulgakov",
-			PDFURL:    "https://archive.org/download/m/m.pdf",
-			EPUBURL:   "https://archive.org/download/m/m.epub",
-			ReaderURL: "https://archive.org/details/m",
-		}},
+	offer := domain.BookOffer{
+		Source:      "belkniga",
+		Title:       "Мастер & Маргарита",
+		Author:      "М. Булгаков",
+		Language:    domain.LangRU,
+		PriceBYN:    "17.47",
+		URL:         "https://belkniga.by/1/",
+		CoverURL:    "https://belkniga.by/upload/iblock/07b/cover.jpg",
+		Description: strings.Repeat("Очень длинная аннотация книги. ", 60),
+		Stores:      []domain.StoreStock{sharedStore, sharedStore, brestStore},
 	}
+	digitals := []domain.DigitalBook{{
+		Source:    "wikisource.ru",
+		Title:     "Мастер и Маргарита",
+		PDFURL:    "https://ru.wikisource.org/1.pdf",
+		ReaderURL: "https://ru.wikisource.org/wiki/1",
+	}}
 
-	minskMsg := FormatSearchResult(res, domain.CityMinsk)
-	if !strings.Contains(minskMsg, "Мастер &amp; Маргарита") {
-		t.Fatalf("expected HTML escaping, got: %s", minskMsg)
-	}
-	if strings.Count(minskMsg, "пр-т Победителей, 11") != 1 {
-		t.Fatalf("expected Minsk address deduplicated to 1 occurrence, got %d in:\n%s", strings.Count(minskMsg, "пр-т Победителей, 11"), minskMsg)
-	}
-	if strings.Contains(minskMsg, "Машерова") {
-		t.Fatalf("Minsk filter should hide Brest store: %s", minskMsg)
-	}
-	if !strings.Contains(minskMsg, ">PDF<") || !strings.Contains(minskMsg, ">EPUB<") || !strings.Contains(minskMsg, ">Читать онлайн<") {
-		t.Fatalf("expected PDF, EPUB, and online reader links: %s", minskMsg)
-	}
-
-	byMsg := FormatSearchResult(res, domain.CityBelarus)
-	if !strings.Contains(byMsg, "Победителей") || !strings.Contains(byMsg, "Машерова") {
-		t.Fatalf("Belarus filter should include both Minsk and Brest stores: %s", byMsg)
-	}
-}
-
-func TestFormatSearchResult_NoMinskStoresShowsHint(t *testing.T) {
-	res := domain.SearchResult{
-		Query: "Редкая книга",
-		Offers: []domain.BookOffer{{
-			Source: "belkniga", Title: "Редкая книга", PriceBYN: "10.00", URL: "https://belkniga.by/r/",
-			Stores: []domain.StoreStock{{City: "Брест", Address: "г. Брест, ул. Советская, 1", InStock: true}},
-		}},
-	}
-	msg := FormatSearchResult(res, domain.CityMinsk)
-	if !strings.Contains(msg, "В Минске сейчас нет в наличии") {
-		t.Fatalf("expected regional fallback hint, got: %s", msg)
-	}
-}
-
-func TestFormatBookPreview_LongCaptionFitsTelegramLimit(t *testing.T) {
-	res := domain.SearchResult{
-		Query: "Преступление и наказание",
-		Offers: []domain.BookOffer{{
-			Title:       "Преступление и наказание",
-			PriceBYN:    "16.02",
-			CoverURL:    "https://belkniga.by/upload/iblock/07b/cover.jpg",
-			Description: strings.Repeat("Очень длинная аннотация книги. ", 80),
-		}},
-	}
-	cover, caption := FormatBookPreview(res)
-	if cover != "https://belkniga.by/upload/iblock/07b/cover.jpg" {
-		t.Fatalf("unexpected cover: %q", cover)
-	}
+	caption := FormatOfferCaption(offer)
 	if len([]rune(caption)) > 1024 {
 		t.Fatalf("caption exceeds Telegram 1024 rune limit: %d", len([]rune(caption)))
 	}
-	if !strings.Contains(caption, "О книге:") || !strings.Contains(caption, "16.02 BYN") {
+	if !strings.Contains(caption, "17.47 BYN") || !strings.Contains(caption, "М. Булгаков") {
 		t.Fatalf("unexpected caption: %s", caption)
+	}
+
+	minskDetail := FormatOfferDetail(offer, domain.CityMinsk, digitals, false)
+	if strings.Count(minskDetail, "пр-т Победителей, 11") != 1 {
+		t.Fatalf("expected deduplicated Minsk store, got:\n%s", minskDetail)
+	}
+	if strings.Contains(minskDetail, "Машерова") {
+		t.Fatalf("expected Brest store hidden under Minsk filter, got:\n%s", minskDetail)
+	}
+	if !strings.Contains(minskDetail, "Викитека") {
+		t.Fatalf("expected readable Wikisource label, got:\n%s", minskDetail)
+	}
+
+	byDetail := FormatOfferDetail(offer, domain.CityBelarus, nil, true)
+	if !strings.Contains(byDetail, "Машерова") || !strings.Contains(byDetail, "Победителей") {
+		t.Fatalf("expected both Minsk and Brest in All-Belarus mode, got:\n%s", byDetail)
+	}
+}
+
+func TestFormatOfferDetail_NoMinskStoresShowsHint(t *testing.T) {
+	offer := domain.BookOffer{
+		Source: "belkniga", Title: "Редкая книга", PriceBYN: "10.00", URL: "https://belkniga.by/r/",
+		Stores: []domain.StoreStock{{City: "Брест", Address: "г. Брест, ул. Советская, 1", InStock: true}},
+	}
+	msg := FormatOfferDetail(offer, domain.CityMinsk, nil, true)
+	if !strings.Contains(msg, "В Минске сейчас нет в наличии") {
+		t.Fatalf("expected regional fallback hint, got: %s", msg)
 	}
 }

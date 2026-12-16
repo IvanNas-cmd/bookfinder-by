@@ -15,6 +15,8 @@ import (
 	"github.com/IvanNas-cmd/bookfinder-by/internal/bot"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/archive"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/bitrix"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/chitatel"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/officeton"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/openlibrary"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/wikisource"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/server"
@@ -52,6 +54,8 @@ func main() {
 		[]service.StoreProvider{
 			bitrix.NewBelkniga(httpClient),
 			bitrix.NewBukvaeshka(httpClient),
+			officeton.NewClient(httpClient),
+			chitatel.NewClient(httpClient),
 		},
 		[]service.DigitalProvider{
 			wikisource.NewClient(httpClient),
@@ -85,16 +89,16 @@ func main() {
 		}
 	}()
 
-	// Lightweight HTTP server for /healthz and /metrics.
+	// HTTP server for /healthz, /metrics, /api/search JSON API, and local web test UI (/).
 	healthSrv := &http.Server{
 		Addr:              healthAddr,
-		Handler:           server.NewMux(store, finder),
+		Handler:           server.NewMux(store, finder, finder),
 		ReadHeaderTimeout: 3 * time.Second,
 	}
 	go func() {
-		logger.Info("health/metrics server listening", "addr", healthAddr)
+		logger.Info("http server listening", "addr", healthAddr)
 		if err := healthSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Warn("health server error", "err", err)
+			logger.Warn("http server error", "err", err)
 		}
 	}()
 	defer func() {
@@ -111,6 +115,7 @@ func main() {
 		os.Exit(1)
 	}
 	handler.Register(b)
+	handler.RegisterCommands(ctx, b)
 
 	logger.Info("bookfinder-by bot started", "timeout", searchTimeout, "cache_ttl", cacheTTL)
 	b.Start(ctx)

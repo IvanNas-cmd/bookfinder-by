@@ -42,7 +42,7 @@ func TestPostgresStore_Integration(t *testing.T) {
 	const expiredKey = "__test_expired_book__"
 	const uid int64 = 999001
 	t.Cleanup(func() {
-		_, _ = st.pool.Exec(ctx, `DELETE FROM search_cache WHERE query_key IN ($1, $2)`, testKey, expiredKey)
+		_, _ = st.pool.Exec(ctx, `DELETE FROM search_cache WHERE query_key IN ($1, $2)`, cacheKey(testKey), cacheKey(expiredKey))
 		_, _ = st.pool.Exec(ctx, `DELETE FROM user_prefs WHERE user_id = $1`, uid)
 		_, _ = st.pool.Exec(ctx, `DELETE FROM favorites WHERE user_id = $1`, uid)
 	})
@@ -79,6 +79,13 @@ func TestPostgresStore_Integration(t *testing.T) {
 	city, err := st.GetUserCity(ctx, uid)
 	if err != nil || city != domain.CityBelarus {
 		t.Fatalf("city = %q, err = %v", city, err)
+	}
+	if err := st.SetUserLang(ctx, uid, domain.LangEN); err != nil {
+		t.Fatalf("SetUserLang: %v", err)
+	}
+	lang, err := st.GetUserLang(ctx, uid)
+	if err != nil || lang != domain.LangEN {
+		t.Fatalf("lang = %q, err = %v", lang, err)
 	}
 
 	if err := st.AddFavorite(ctx, uid, "Clean Code", "https://belkniga.by/test-clean-code"); err != nil {

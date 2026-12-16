@@ -82,7 +82,7 @@ func TestFinder_FanOutGracefulDegradationAndCache(t *testing.T) {
 			stubDigitalProvider{
 				name: "archive.org",
 				books: []domain.DigitalBook{
-					{Source: "archive.org", Title: "Master and Margarita", PDFURL: "https://archive.org/1.pdf", ReaderURL: "https://archive.org/details/1"},
+					{Source: "archive.org", Title: "Мастер и Маргарита", PDFURL: "https://archive.org/1.pdf", ReaderURL: "https://archive.org/details/1"},
 				},
 			},
 		},
@@ -138,20 +138,29 @@ func TestFinder_TimeoutCancelsSlowProvider(t *testing.T) {
 	}
 }
 
-func TestFinder_RelevanceSortingAndMetrics(t *testing.T) {
+func TestFinder_RelevanceFilteringSortingAndMetrics(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := NewFinder(
 		[]StoreProvider{
 			stubStoreProvider{
 				name: "belkniga",
 				offers: []domain.BookOffer{
-					{Source: "belkniga", Title: "Белые ночи", Stores: []domain.StoreStock{{City: "Минск"}, {City: "Брест"}}},
-					{Source: "belkniga", Title: "Преступление и наказание", Stores: []domain.StoreStock{{City: "Минск"}}},
+					{Source: "belkniga", Title: "Белые ночи", URL: "https://b/1", Stores: []domain.StoreStock{{City: "Минск", InStock: true}}},
+					{Source: "belkniga", Title: "Преступление и наказание. Издание 2", URL: "https://b/2", Stores: []domain.StoreStock{{City: "Брест", InStock: true}}},
+					{Source: "belkniga", Title: "Преступление и наказание", URL: "https://b/3", Stores: []domain.StoreStock{{City: "Минск", InStock: true}}},
 				},
 			},
 			stubStoreProvider{name: "broken_store", err: errors.New("boom")},
 		},
-		nil,
+		[]DigitalProvider{
+			stubDigitalProvider{
+				name: "wikisource",
+				books: []domain.DigitalBook{
+					{Source: "wikisource.ru", Title: "Постановление Совета Министров", ReaderURL: "https://w/noise"},
+					{Source: "wikisource.ru", Title: "Преступление и наказание (Достоевский)", ReaderURL: "https://w/ok"},
+				},
+			},
+		},
 		nil,
 		time.Second,
 		time.Minute,
@@ -163,7 +172,10 @@ func TestFinder_RelevanceSortingAndMetrics(t *testing.T) {
 		t.Fatalf("Search err: %v", err)
 	}
 	if len(res.Offers) != 2 || res.Offers[0].Title != "Преступление и наказание" {
-		t.Fatalf("expected exact title match first, got %+v", res.Offers)
+		t.Fatalf("expected 2 relevant offers with Minsk match first and noise removed, got %+v", res.Offers)
+	}
+	if len(res.Digital) != 1 || res.Digital[0].Title != "Преступление и наказание (Достоевский)" {
+		t.Fatalf("expected unrelated digital decree filtered out, got %+v", res.Digital)
 	}
 	m := f.Metrics()
 	if m.SearchesTotal != 1 || m.CacheMissesTotal != 1 || m.ProviderErrorsTotal != 1 {

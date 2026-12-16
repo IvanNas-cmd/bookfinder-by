@@ -76,8 +76,10 @@ CREATE INDEX IF NOT EXISTS idx_search_cache_expires_at ON search_cache (expires_
 
 CREATE TABLE IF NOT EXISTS user_prefs (
 	user_id BIGINT PRIMARY KEY,
-	city TEXT NOT NULL DEFAULT 'minsk'
+	city TEXT NOT NULL DEFAULT 'minsk',
+	lang TEXT NOT NULL DEFAULT 'all'
 );
+ALTER TABLE user_prefs ADD COLUMN IF NOT EXISTS lang TEXT NOT NULL DEFAULT 'all';
 
 CREATE TABLE IF NOT EXISTS favorites (
 	id BIGSERIAL PRIMARY KEY,
@@ -99,9 +101,13 @@ func normalizeKey(query string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(query)), " "))
 }
 
+func cacheKey(query string) string {
+	return "v2:" + normalizeKey(query)
+}
+
 // GetCachedSearch returns a cached SearchResult if present and unexpired.
 func (s *PostgresStore) GetCachedSearch(ctx context.Context, query string) (domain.SearchResult, bool, error) {
-	key := normalizeKey(query)
+	key := cacheKey(query)
 	var raw []byte
 	var expiresAt time.Time
 	err := s.pool.QueryRow(
@@ -129,7 +135,7 @@ func (s *PostgresStore) GetCachedSearch(ctx context.Context, query string) (doma
 
 // PutCachedSearch upserts a SearchResult into PostgreSQL JSONB cache with the given TTL.
 func (s *PostgresStore) PutCachedSearch(ctx context.Context, query string, res domain.SearchResult, ttl time.Duration) error {
-	key := normalizeKey(query)
+	key := cacheKey(query)
 	res.FromCache = false
 	data, err := json.Marshal(res)
 	if err != nil {
@@ -177,6 +183,40 @@ func (s *PostgresStore) SetUserCity(ctx context.Context, userID int64, city stri
 	)
 	if err != nil {
 		return fmt.Errorf("set user city: %w", err)
+	}
+	return nil
+}
+
+// GetUserLang returns the user's preferred book language filter ("all" or "en").
+func (s *PostgresStore) GetUserLang(ctx context.Context, userID int64) (string, error) {
+	var lang string
+	err := s.pool.QueryRow(ctx, `SELECT lang FROM user_prefs WHERE user_id = $1`, userID).Scan(&lang)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.LangAll, nil
+	}
+	if err != nil {
+		return domain.LangAll, fmt.Errorf("get user lang: %w", err)
+	}
+	if lang != domain.LangEN {
+		return domain.LangAll, nil
+	}
+	return lang, nil
+}
+
+// SetUserLang persists the user's preferred language filter ("all" or "en").
+func (s *PostgresStore) SetUserLang(ctx context.Context, userID int64, lang string) error {
+	if lang != domain.LangEN {
+		lang = domain.LangAll
+	}
+	_, err := s.pool.Exec(
+		ctx,
+		`INSERT INTO user_prefs (user_id, lang)
+		 VALUES ($1, $2)
+		 ON CONFLICT (user_id) DO UPDATE SET lang = EXCLUDED.lang`,
+		userID, lang,
+	)
+	if err != nil {
+		return fmt.Errorf("set user lang: %w", err)
 	}
 	return nil
 }
