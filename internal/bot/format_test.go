@@ -68,11 +68,14 @@ func TestFormatSearchList_TwoStepAndOriginalFilter(t *testing.T) {
 	}
 
 	allMsg := FormatSearchList(res, domain.CityMinsk, domain.LangAll)
-	if !strings.Contains(allMsg, "Выбери нужное издание кнопкой ниже") {
+	if !strings.Contains(allMsg, "Выбери издание для подробностей") {
 		t.Fatalf("expected 2-step selection prompt, got:\n%s", allMsg)
 	}
 	if !strings.Contains(allMsg, "Офистон Маркет") || !strings.Contains(allMsg, "Internet Archive") {
 		t.Fatalf("expected readable store and archive labels, got:\n%s", allMsg)
+	}
+	if strings.ContainsAny(allMsg, "📖🇬🇧🔤📱📍⭐🔍🌍") {
+		t.Fatalf("expected clean emoji-free Telegram typography, got:\n%s", allMsg)
 	}
 
 	enOffers, enDigital := FilterResultByLang(res, domain.LangEN)

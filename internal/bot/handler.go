@@ -85,11 +85,11 @@ func (h *Handler) Register(b *tgbot.Bot) {
 func (h *Handler) RegisterCommands(ctx context.Context, b *tgbot.Bot) {
 	_, err := b.SetMyCommands(ctx, &tgbot.SetMyCommandsParams{
 		Commands: []models.BotCommand{
-			{Command: "start", Description: "С чего начать и примеры поиска"},
-			{Command: "lang", Description: "Язык: Все или 🇬🇧 Только оригиналы"},
-			{Command: "city", Description: "Регион: Минск или Вся Беларусь"},
+			{Command: "start", Description: "Начало работы и примеры поиска"},
+			{Command: "lang", Description: "Язык: все или только оригиналы (EN)"},
+			{Command: "city", Description: "Регион: Минск или вся Беларусь"},
 			{Command: "favorites", Description: "Сохранённые книги"},
-			{Command: "help", Description: "Как работает поиск"},
+			{Command: "help", Description: "Справка по поиску"},
 		},
 	})
 	if err != nil {
@@ -358,7 +358,7 @@ func (h *Handler) handleFavorites(ctx context.Context, b *tgbot.Bot, update *mod
 	if len(favs) == 0 {
 		_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
 			ChatID: update.Message.Chat.ID,
-			Text:   "В избранном пока пусто. Открой любую книгу и нажми «⭐ В избранное».",
+			Text:   "В избранном пока пусто. Открой любую книгу и нажми «В избранное».",
 		})
 		return
 	}
@@ -621,9 +621,13 @@ func searchListKeyboard(res domain.SearchResult, cityFilter, langFilter string) 
 			break
 		}
 		num++
-		label := fmt.Sprintf("%d. %s %s", num, langBadgeIcon(io.Offer.Language), truncate(io.Offer.Title, 30))
+		prefix := ""
+		if t := langTag(io.Offer.Language); t != "" {
+			prefix = "[" + t + "] "
+		}
+		label := fmt.Sprintf("%d. %s%s", num, prefix, truncate(io.Offer.Title, 28))
 		if io.Offer.PriceBYN != "" {
-			label += " · " + io.Offer.PriceBYN + " р."
+			label += " · " + io.Offer.PriceBYN + " BYN"
 		}
 		rows = append(rows, []models.InlineKeyboardButton{{
 			Text:         label,
@@ -638,7 +642,7 @@ func searchListKeyboard(res domain.SearchResult, cityFilter, langFilter string) 
 		}
 		shownDig++
 		num++
-		label := fmt.Sprintf("%d. 📱 %s", num, truncate(id.Book.Title, 34))
+		label := fmt.Sprintf("%d. [PDF/Текст] %s", num, truncate(id.Book.Title, 28))
 		rows = append(rows, []models.InlineKeyboardButton{{
 			Text:         label,
 			CallbackData: fmt.Sprintf("pick:d:%d", id.Index),
@@ -647,14 +651,14 @@ func searchListKeyboard(res domain.SearchResult, cityFilter, langFilter string) 
 
 	var filterRow []models.InlineKeyboardButton
 	if langFilter == domain.LangEN {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "🌍 Все языки", CallbackData: "lang:" + domain.LangAll})
+		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Все языки", CallbackData: "lang:" + domain.LangAll})
 	} else {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "🇬🇧 Только оригиналы", CallbackData: "lang:" + domain.LangEN})
+		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Только оригинал (EN)", CallbackData: "lang:" + domain.LangEN})
 	}
 	if cityFilter == domain.CityMinsk {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "📍 Вся РБ", CallbackData: "city:" + domain.CityBelarus})
+		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Вся Беларусь", CallbackData: "city:" + domain.CityBelarus})
 	} else {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "📍 Только Минск", CallbackData: "city:" + domain.CityMinsk})
+		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Только Минск", CallbackData: "city:" + domain.CityMinsk})
 	}
 	rows = append(rows, filterRow)
 
@@ -665,20 +669,20 @@ func offerDetailKeyboard(offerIdx int, cityFilter string) *models.InlineKeyboard
 	var cityBtn models.InlineKeyboardButton
 	if cityFilter == domain.CityMinsk {
 		cityBtn = models.InlineKeyboardButton{
-			Text:         "📍 Вся Беларусь",
+			Text:         "Показать всю Беларусь",
 			CallbackData: fmt.Sprintf("pick:city:%s:%d", domain.CityBelarus, offerIdx),
 		}
 	} else {
 		cityBtn = models.InlineKeyboardButton{
-			Text:         "📍 Только Минск",
+			Text:         "Только Минск",
 			CallbackData: fmt.Sprintf("pick:city:%s:%d", domain.CityMinsk, offerIdx),
 		}
 	}
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{
 			{
-				{Text: "← Назад к списку", CallbackData: "list:back"},
-				{Text: "⭐ В избранное", CallbackData: fmt.Sprintf("fav:o:%d", offerIdx)},
+				{Text: "Назад к списку", CallbackData: "list:back"},
+				{Text: "В избранное", CallbackData: fmt.Sprintf("fav:o:%d", offerIdx)},
 			},
 			{cityBtn},
 		},
@@ -688,8 +692,8 @@ func offerDetailKeyboard(offerIdx int, cityFilter string) *models.InlineKeyboard
 func digitalDetailKeyboard(digIdx int) *models.InlineKeyboardMarkup {
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "← Назад к списку", CallbackData: "list:back"},
-			{Text: "⭐ В избранное", CallbackData: fmt.Sprintf("fav:d:%d", digIdx)},
+			{Text: "Назад к списку", CallbackData: "list:back"},
+			{Text: "В избранное", CallbackData: fmt.Sprintf("fav:d:%d", digIdx)},
 		}},
 	}
 }
@@ -697,20 +701,20 @@ func digitalDetailKeyboard(digIdx int) *models.InlineKeyboardMarkup {
 func startKeyboard(city, lang string) *models.InlineKeyboardMarkup {
 	var langBtn, cityBtn models.InlineKeyboardButton
 	if lang == domain.LangEN {
-		langBtn = models.InlineKeyboardButton{Text: "Язык: 🇬🇧 Оригиналы (сменить)", CallbackData: "lang:" + domain.LangAll}
+		langBtn = models.InlineKeyboardButton{Text: "Язык: только EN (переключить)", CallbackData: "lang:" + domain.LangAll}
 	} else {
-		langBtn = models.InlineKeyboardButton{Text: "Язык: 🌍 Все (вкл. 🇬🇧 Оригиналы)", CallbackData: "lang:" + domain.LangEN}
+		langBtn = models.InlineKeyboardButton{Text: "Язык: все (вкл. EN)", CallbackData: "lang:" + domain.LangEN}
 	}
 	if city == domain.CityBelarus {
-		cityBtn = models.InlineKeyboardButton{Text: "Регион: Вся РБ", CallbackData: "city:" + domain.CityMinsk}
+		cityBtn = models.InlineKeyboardButton{Text: "Регион: вся Беларусь", CallbackData: "city:" + domain.CityMinsk}
 	} else {
 		cityBtn = models.InlineKeyboardButton{Text: "Регион: Минск", CallbackData: "city:" + domain.CityBelarus}
 	}
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{
 			{
-				{Text: "🔍 Пример: Достоевский Идиот", CallbackData: "demo:Достоевский Идиот"},
-				{Text: "🔍 Пример: Harry Potter", CallbackData: "demo:Harry Potter"},
+				{Text: "Достоевский Идиот", CallbackData: "demo:Достоевский Идиот"},
+				{Text: "Harry Potter", CallbackData: "demo:Harry Potter"},
 			},
 			{langBtn},
 			{cityBtn},
@@ -730,8 +734,8 @@ func cityKeyboard() *models.InlineKeyboardMarkup {
 func langKeyboard() *models.InlineKeyboardMarkup {
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "🌍 Все языки", CallbackData: "lang:" + domain.LangAll},
-			{Text: "🇬🇧 Только оригиналы (EN)", CallbackData: "lang:" + domain.LangEN},
+			{Text: "Все языки", CallbackData: "lang:" + domain.LangAll},
+			{Text: "Только оригинал (EN)", CallbackData: "lang:" + domain.LangEN},
 		}},
 	}
 }
