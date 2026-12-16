@@ -1,0 +1,659 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tgbot "github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
+
+	"github.com/IvanNas-cmd/bookfinder-by/internal/domain"
+)
+
+type captureDeadlineFinder struct {
+	hasDeadline bool
+	remaining   time.Duration
+	gotQuery    string
+}
+
+func (f *captureDeadlineFinder) Search(ctx context.Context, query string) (domain.SearchResult, error) {
+	f.gotQuery = query
+	if dl, ok := ctx.Deadline(); ok {
+		f.hasDeadline = true
+		f.remaining = time.Until(dl)
+	}
+	return domain.SearchResult{}, errors.New("abort before telegram api call")
+}
+
+func TestHandleInlineQuery_SetsEightSecondTimeout(t *testing.T) {
+	finder := &captureDeadlineFinder{}
+	h := NewHandler(finder, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	h.handleInlineQuery(context.Background(), nil, &models.InlineQuery{
+		ID:    "iq-1",
+		Query: "1984",
+	})
+
+	if finder.gotQuery != "1984" {
+		t.Fatalf("expected query %q, got %q", "1984", finder.gotQuery)
+	}
+	if !finder.hasDeadline {
+		t.Fatalf("expected inline search context to have a deadline")
+	}
+	if finder.remaining <= 0 || finder.remaining > inlineQueryTimeout {
+		t.Fatalf("expected remaining timeout within (0, %v], got %v", inlineQueryTimeout, finder.remaining)
+	}
+}
+
+type stubUserStore struct {
+	mu      sync.Mutex
+	cities  map[int64]string
+	langs   map[int64]string
+	favs    map[int64][]domain.FavoriteBook
+	nextID  int64
+	addErr  error
+	listErr error
+	delErr  error
+}
+
+func newStubUserStore() *stubUserStore {
+	return &stubUserStore{
+		cities: make(map[int64]string),
+		langs:  make(map[int64]string),
+		favs:   make(map[int64][]domain.FavoriteBook),
+		nextID: 1,
+	}
+}
+
+func (s *stubUserStore) GetUserCity(_ context.Context, userID int64) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.cities[userID]; ok {
+		return c, nil
+	}
+	return domain.CityMinsk, nil
+}
+
+func (s *stubUserStore) SetUserCity(_ context.Context, userID int64, city string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cities[userID] = city
+	return nil
+}
+
+func (s *stubUserStore) GetUserLang(_ context.Context, userID int64) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.langs[userID]; ok {
+		return l, nil
+	}
+	return domain.LangAll, nil
+}
+
+func (s *stubUserStore) SetUserLang(_ context.Context, userID int64, lang string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.langs[userID] = lang
+	return nil
+}
+
+func (s *stubUserStore) AddFavorite(_ context.Context, userID int64, title, rawURL string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.addErr != nil {
+		return s.addErr
+	}
+	for _, f := range s.favs[userID] {
+		if f.URL == rawURL {
+			return nil
+		}
+	}
+	s.favs[userID] = append([]domain.FavoriteBook{{ID: s.nextID, Title: title, URL: rawURL}}, s.favs[userID]...)
+	s.nextID++
+	return nil
+}
+
+func (s *stubUserStore) ListFavorites(_ context.Context, userID int64, limit int) ([]domain.FavoriteBook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	items := s.favs[userID]
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]domain.FavoriteBook, len(items))
+	copy(out, items)
+	return out, nil
+}
+
+func (s *stubUserStore) DeleteFavorite(_ context.Context, userID, favID int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.delErr != nil {
+		return false, s.delErr
+	}
+	items := s.favs[userID]
+	for i, f := range items {
+		if f.ID == favID {
+			s.favs[userID] = append(items[:i], items[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type stubFinderFunc func(ctx context.Context, query string) (domain.SearchResult, error)
+
+func (f stubFinderFunc) Search(ctx context.Context, query string) (domain.SearchResult, error) {
+	return f(ctx, query)
+}
+
+type tgAPICall struct {
+	Method          string
+	ChatID          string
+	MessageID       string
+	Text            string
+	Caption         string
+	ReplyMarkup     string
+	CallbackQueryID string
+	AnswerText      string
+	ShowAlert       string
+	Action          string
+}
+
+type fakeTGServer struct {
+	srv      *httptest.Server
+	bot      *tgbot.Bot
+	mu       sync.Mutex
+	calls    []tgAPICall
+	nextMsg  atomic.Int64
+	failSend atomic.Bool
+}
+
+func newFakeTGServer(t *testing.T) *fakeTGServer {
+	t.Helper()
+	f := &fakeTGServer{}
+	f.nextMsg.Store(100)
+
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+
+		_ = r.ParseMultipartForm(4 << 20)
+		_ = r.ParseForm()
+		call := tgAPICall{
+			Method:          method,
+			ChatID:          r.FormValue("chat_id"),
+			MessageID:       r.FormValue("message_id"),
+			Text:            r.FormValue("text"),
+			Caption:         r.FormValue("caption"),
+			ReplyMarkup:     r.FormValue("reply_markup"),
+			CallbackQueryID: r.FormValue("callback_query_id"),
+			AnswerText:      r.FormValue("text"),
+			ShowAlert:       r.FormValue("show_alert"),
+			Action:          r.FormValue("action"),
+		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if method == "sendPhoto" && f.failSend.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: wrong file identifier"}`))
+			return
+		}
+
+		switch method {
+		case "deleteMessage", "answerCallbackQuery", "sendChatAction":
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			id := f.nextMsg.Add(1)
+			resp := map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"message_id": id,
+					"chat":       map[string]any{"id": 100, "type": "private"},
+					"date":       1,
+					"text":       "ok",
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+
+	b, err := tgbot.New("12345:test-token", tgbot.WithServerURL(f.srv.URL), tgbot.WithSkipGetMe())
+	if err != nil {
+		t.Fatalf("tgbot.New: %v", err)
+	}
+	f.bot = b
+	return f
+}
+
+func (f *fakeTGServer) allCalls() []tgAPICall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]tgAPICall, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+func (f *fakeTGServer) callsFor(method string) []tgAPICall {
+	var out []tgAPICall
+	for _, c := range f.allCalls() {
+		if c.Method == method {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func assertKeyboardCallbacksValid(t *testing.T, name string, kb *models.InlineKeyboardMarkup) {
+	t.Helper()
+	if kb == nil {
+		return
+	}
+	for rIdx, row := range kb.InlineKeyboard {
+		for cIdx, btn := range row {
+			if btn.CallbackData == "" {
+				continue
+			}
+			if len(btn.CallbackData) > maxCallbackDataBytes {
+				t.Fatalf("%s[%d][%d] CallbackData exceeds 64 bytes (%d): %q",
+					name, rIdx, cIdx, len(btn.CallbackData), btn.CallbackData)
+			}
+		}
+	}
+}
+
+func TestCallbackDataWithin64Bytes(t *testing.T) {
+	const sid = "deadbeef"
+	res := domain.SearchResult{
+		Query:         strings.Repeat("Достоевский", 10),
+		FailedSources: []string{"belkniga"},
+		Offers: []domain.BookOffer{
+			{Source: "belkniga", Title: "Идиот", Language: domain.LangRU, PriceBYN: "20.00"},
+		},
+		Digital: []domain.DigitalBook{
+			{Source: "wikisource.ru", Title: "Идиот", Language: "ru"},
+		},
+	}
+
+	assertKeyboardCallbacksValid(t, "searchListAll", searchListKeyboard(sid, res, domain.CityMinsk, domain.LangAll))
+	assertKeyboardCallbacksValid(t, "searchListENEmpty", searchListKeyboard(sid, domain.SearchResult{
+		Query: "Идиот", Offers: res.Offers, FailedSources: []string{"chitatel"},
+	}, domain.CityMinsk, domain.LangEN))
+	assertKeyboardCallbacksValid(t, "offerDetailWorstCase", offerDetailKeyboard(sid, 999999, domain.CityMinsk, true, true, math.MaxInt64))
+	assertKeyboardCallbacksValid(t, "digitalDetail", digitalDetailKeyboard(sid, 999999))
+	assertKeyboardCallbacksValid(t, "startKeyboard", startKeyboard(domain.CityMinsk, domain.LangAll))
+	assertKeyboardCallbacksValid(t, "cityKeyboard", cityKeyboard(domain.CityBelarus))
+	assertKeyboardCallbacksValid(t, "langKeyboard", langKeyboard(domain.LangEN))
+	assertKeyboardCallbacksValid(t, "favoritesWorstCase", favoritesKeyboard([]domain.FavoriteBook{
+		{ID: math.MaxInt64, Title: "Test", URL: "https://example.com"},
+	}))
+	// 120 Cyrillic runes (240 bytes) must be clamped strictly <= 64 bytes.
+	longCyrillic := strings.Repeat("Преступление", 10)
+	assertKeyboardCallbacksValid(t, "expiredCyrillic", expiredKeyboard(longCyrillic))
+}
+
+func TestSessions_IsolationExpiryAndOldestEviction(t *testing.T) {
+	h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.maxSess = 2
+	h.sessTTL = 50 * time.Millisecond
+
+	sidA := h.saveSession(10, domain.SearchResult{Query: "Книга A", Offers: []domain.BookOffer{{Title: "A"}}})
+	time.Sleep(5 * time.Millisecond)
+	sidB := h.saveSession(10, domain.SearchResult{Query: "Книга B", Offers: []domain.BookOffer{{Title: "B"}}})
+
+	// Both sessions exist concurrently and stay isolated.
+	if resA, ok := h.getSession(10, sidA); !ok || resA.Query != "Книга A" {
+		t.Fatalf("expected session A, got ok=%v res=%+v", ok, resA)
+	}
+	if resB, ok := h.getSession(10, sidB); !ok || resB.Query != "Книга B" {
+		t.Fatalf("expected session B, got ok=%v res=%+v", ok, resB)
+	}
+	// Cross-user access must fail.
+	if _, ok := h.getSession(999, sidA); ok {
+		t.Fatalf("expected cross-user access denied")
+	}
+
+	// Saving 3rd session evicts oldest (sidA) while preserving sidB.
+	sidC := h.saveSession(20, domain.SearchResult{Query: "Книга C"})
+	if _, ok := h.getSession(10, sidA); ok {
+		t.Fatalf("expected oldest session A evicted")
+	}
+	if _, ok := h.getSession(10, sidB); !ok {
+		t.Fatalf("expected newer session B preserved after eviction")
+	}
+	if _, ok := h.getSession(20, sidC); !ok {
+		t.Fatalf("expected newest session C present")
+	}
+
+	// After TTL, sessions expire.
+	time.Sleep(65 * time.Millisecond)
+	if _, ok := h.getSession(10, sidB); ok {
+		t.Fatalf("expected session B expired after TTL")
+	}
+}
+
+func TestExecuteSearch_WaitingStatusAndFastPathPartialFailure(t *testing.T) {
+	t.Run("sends typing and edits waiting message into list", func(t *testing.T) {
+		tg := newFakeTGServer(t)
+		store := newStubUserStore()
+		finder := stubFinderFunc(func(context.Context, string) (domain.SearchResult, error) {
+			time.Sleep(25 * time.Millisecond)
+			return domain.SearchResult{
+				Query: "Идиот",
+				Offers: []domain.BookOffer{
+					{Source: "belkniga", Title: "Идиот 1", URL: "https://b/1"},
+					{Source: "bukvaeshka", Title: "Идиот 2", URL: "https://b/2"},
+				},
+			}, nil
+		})
+		h := NewHandler(finder, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.typingInterval = 15 * time.Millisecond
+
+		h.executeSearch(context.Background(), tg.bot, 1, 100, "Идиот")
+
+		if len(tg.callsFor("sendChatAction")) == 0 {
+			t.Fatalf("expected sendChatAction typing indicator")
+		}
+		sentMsgs := tg.callsFor("sendMessage")
+		if len(sentMsgs) != 1 || !strings.Contains(sentMsgs[0].Text, "Ищу") {
+			t.Fatalf("expected 1 waiting status message, got %+v", sentMsgs)
+		}
+		edits := tg.callsFor("editMessageText")
+		if len(edits) != 1 || !strings.Contains(edits[0].Text, "Выбери издание") {
+			t.Fatalf("expected waiting message edited into list, got %+v", edits)
+		}
+	})
+
+	t.Run("fast path includes partial failure warning and omits back button", func(t *testing.T) {
+		tg := newFakeTGServer(t)
+		store := newStubUserStore()
+		finder := stubFinderFunc(func(context.Context, string) (domain.SearchResult, error) {
+			return domain.SearchResult{
+				Query:         "Редкая книга",
+				FailedSources: []string{"chitatel"},
+				Offers: []domain.BookOffer{{
+					Source:   "belkniga",
+					Title:    "Редкая книга",
+					URL:      "https://belkniga.by/1",
+					CoverURL: "https://belkniga.by/cover.jpg",
+				}},
+			}, nil
+		})
+		h := NewHandler(finder, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.executeSearch(context.Background(), tg.bot, 1, 100, "Редкая книга")
+
+		if len(tg.callsFor("sendPhoto")) != 1 {
+			t.Fatalf("expected cover photo sent")
+		}
+		if len(tg.callsFor("deleteMessage")) != 1 {
+			t.Fatalf("expected waiting status message deleted after sending cover card")
+		}
+		sentMsgs := tg.callsFor("sendMessage")
+		lastMsg := sentMsgs[len(sentMsgs)-1]
+		if !strings.Contains(lastMsg.Text, "Читатель.by") || !strings.Contains(lastMsg.Text, "неполными") {
+			t.Fatalf("expected partial failure warning in fast-path card, got:\n%s", lastMsg.Text)
+		}
+		if strings.Contains(lastMsg.ReplyMarkup, "Назад к списку") {
+			t.Fatalf("did not expect Back button on fast-path single result, got markup=%s", lastMsg.ReplyMarkup)
+		}
+	})
+}
+
+func TestNavigation_CoverCleanupAndCityHeaderPreservation(t *testing.T) {
+	tg := newFakeTGServer(t)
+	store := newStubUserStore()
+	h := NewHandler(nil, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	res := domain.SearchResult{
+		Query:         "1984",
+		FailedSources: []string{"officeton"},
+		Offers: []domain.BookOffer{
+			{
+				Source:   "belkniga",
+				Title:    "1984",
+				URL:      "https://belkniga.by/1984",
+				CoverURL: "https://belkniga.by/cover.jpg",
+				Stores:   []domain.StoreStock{{City: "Брест", Address: "г. Брест, ул. Советская, 1", InStock: true}},
+			},
+			{Source: "bukvaeshka", Title: "1984 (2)", URL: "https://bukvaeshka.by/1984"},
+		},
+	}
+	sid := h.saveSession(1, res)
+
+	// 1. Pick offer with cover photo -> sends photo (msgID=101) + detail msg (msgID=102) and deletes list msg (50).
+	h.handlePickCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-1",
+			From: models.User{ID: 1},
+			Data: fmt.Sprintf("pick:o:%s:0", sid),
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 50, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	dels := tg.callsFor("deleteMessage")
+	if len(dels) != 1 || dels[0].MessageID != "50" {
+		t.Fatalf("expected list message 50 deleted when cover card opened, got %+v", dels)
+	}
+	sent := tg.callsFor("sendMessage")
+	if len(sent) != 1 || !strings.Contains(sent[0].ReplyMarkup, `"list:b:`+sid+`:101"`) {
+		t.Fatalf("expected back button carrying photoMsgID 101, got %+v", sent)
+	}
+
+	// 2. Click Back to list -> deletes photoMsgID 101 and edits detail msg 102 back into list.
+	h.handleListCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-2",
+			From: models.User{ID: 1},
+			Data: fmt.Sprintf("list:b:%s:101", sid),
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 102, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	dels = tg.callsFor("deleteMessage")
+	if len(dels) != 2 || dels[1].MessageID != "101" {
+		t.Fatalf("expected cover photo 101 deleted on back-to-list, got %+v", dels)
+	}
+	edits := tg.callsFor("editMessageText")
+	if len(edits) != 1 || !strings.Contains(edits[0].Text, "Выбери издание") {
+		t.Fatalf("expected detail message edited back into search list, got %+v", edits)
+	}
+
+	// 3. Simulate photo fallback (hdr=1): switching city keeps header intact and preserves FailedSources.
+	h.handlePickCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-3",
+			From: models.User{ID: 1},
+			Data: fmt.Sprintf("pick:c:%s:b:0:1:1:0", sid),
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 103, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	edits = tg.callsFor("editMessageText")
+	lastEdit := edits[len(edits)-1]
+	if !strings.Contains(lastEdit.Text, "<b>1984</b>") || !strings.Contains(lastEdit.Text, "г. Брест, ул. Советская, 1") {
+		t.Fatalf("expected header and Brest store preserved on city switch, got:\n%s", lastEdit.Text)
+	}
+	if !strings.Contains(lastEdit.Text, "Офистон Маркет") {
+		t.Fatalf("expected FailedSources warning preserved on city switch, got:\n%s", lastEdit.Text)
+	}
+}
+
+func TestExpiredAndInaccessibleCallbacks(t *testing.T) {
+	tg := newFakeTGServer(t)
+	h := NewHandler(nil, newStubUserStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. Expired sid on search list replaces markup with retryq: button (<= 64 bytes).
+	h.handlePickCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-exp",
+			From: models.User{ID: 1},
+			Data: "pick:o:deadbeef:0",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{
+					ID:   77,
+					Chat: models.Chat{ID: 100},
+					Text: "Мастер и Маргарита\nМинск · Все языки",
+				},
+			},
+		},
+	})
+	answers := tg.callsFor("answerCallbackQuery")
+	if len(answers) != 1 || answers[0].ShowAlert != "true" {
+		t.Fatalf("expected alert answer on expired callback, got %+v", answers)
+	}
+	mkEdits := tg.callsFor("editMessageReplyMarkup")
+	if len(mkEdits) != 1 || !strings.Contains(mkEdits[0].ReplyMarkup, `"retryq:Мастер и Маргарита"`) {
+		t.Fatalf("expected retryq keyboard on expired list, got %+v", mkEdits)
+	}
+
+	// 2. Inaccessible message (>48h old, Message == nil) still answers callback cleanly.
+	h.handlePickCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-old",
+			From: models.User{ID: 1},
+			Data: "pick:o:deadbeef:0",
+			Message: models.MaybeInaccessibleMessage{
+				InaccessibleMessage: &models.InaccessibleMessage{Chat: models.Chat{ID: 100}, MessageID: 1},
+			},
+		},
+	})
+	answers = tg.callsFor("answerCallbackQuery")
+	if len(answers) != 2 || answers[1].CallbackQueryID != "cb-old" {
+		t.Fatalf("expected answerCallbackQuery for inaccessible message, got %+v", answers)
+	}
+}
+
+func TestFavorites_AddErrorEPUBFallbackAndDelete(t *testing.T) {
+	tg := newFakeTGServer(t)
+	store := newStubUserStore()
+	h := NewHandler(nil, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	sid := h.saveSession(1, domain.SearchResult{
+		Query: "Crime and Punishment",
+		Digital: []domain.DigitalBook{{
+			Source:  "gutendex",
+			Title:   "Crime and Punishment",
+			EPUBURL: "https://gutenberg.org/2554.epub",
+		}},
+	})
+
+	// 1. AddFavorite DB error must alert user instead of falsely claiming success.
+	store.addErr = errors.New("db down")
+	h.handleFavoriteCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-fav-err",
+			From: models.User{ID: 1},
+			Data: fmt.Sprintf("fav:d:%s:0", sid),
+		},
+	})
+	answers := tg.callsFor("answerCallbackQuery")
+	if len(answers) != 1 || !strings.Contains(answers[0].AnswerText, "Не удалось сохранить") || answers[0].ShowAlert != "true" {
+		t.Fatalf("expected error alert when AddFavorite fails, got %+v", answers)
+	}
+
+	// 2. Digital EPUB-only fallback saves cleanly.
+	store.addErr = nil
+	h.handleFavoriteCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-fav-ok",
+			From: models.User{ID: 1},
+			Data: fmt.Sprintf("fav:d:%s:0", sid),
+		},
+	})
+	favs, _ := store.ListFavorites(context.Background(), 1, 10)
+	if len(favs) != 1 || favs[0].URL != "https://gutenberg.org/2554.epub" {
+		t.Fatalf("expected EPUB favorite saved, got %+v", favs)
+	}
+
+	// 3. /favorites renders delete button.
+	h.handleFavorites(context.Background(), tg.bot, &models.Update{
+		Message: &models.Message{
+			ID:   20,
+			Chat: models.Chat{ID: 100},
+			From: &models.User{ID: 1},
+			Text: "/favorites",
+		},
+	})
+	sent := tg.callsFor("sendMessage")
+	delCB := fmt.Sprintf("fav:del:%d", favs[0].ID)
+	if len(sent) != 1 || !strings.Contains(sent[0].ReplyMarkup, delCB) {
+		t.Fatalf("expected delete callback %q in /favorites message, got %+v", delCB, sent)
+	}
+
+	// 4. Deleting favorite removes from store and updates /favorites message in place.
+	h.handleFavoriteCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-del",
+			From: models.User{ID: 1},
+			Data: delCB,
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 101, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+	favsAfter, _ := store.ListFavorites(context.Background(), 1, 10)
+	if len(favsAfter) != 0 {
+		t.Fatalf("expected favorite deleted from store, got %+v", favsAfter)
+	}
+	edits := tg.callsFor("editMessageText")
+	if len(edits) != 1 || !strings.Contains(edits[0].Text, "В избранном пока пусто") {
+		t.Fatalf("expected /favorites message edited to empty state, got %+v", edits)
+	}
+}
+
+func TestSettingsCallback_DoesNotClobberStartWithOldSearch(t *testing.T) {
+	tg := newFakeTGServer(t)
+	store := newStubUserStore()
+	h := NewHandler(nil, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// User already has an active search session.
+	_ = h.saveSession(1, domain.SearchResult{
+		Query:  "Старый поиск",
+		Offers: []domain.BookOffer{{Source: "belkniga", Title: "Старый поиск"}},
+	})
+
+	h.handleSettingsCallback(context.Background(), tg.bot, &models.Update{
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "cb-set",
+			From: models.User{ID: 1},
+			Data: "set:c:s:b",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{ID: 88, Chat: models.Chat{ID: 100}},
+			},
+		},
+	})
+
+	edits := tg.callsFor("editMessageText")
+	if len(edits) != 1 {
+		t.Fatalf("expected 1 edit on /start message, got %d", len(edits))
+	}
+	if !strings.Contains(edits[0].Text, "BookFinder BY") || strings.Contains(edits[0].Text, "Старый поиск") {
+		t.Fatalf("expected /start welcome text updated without clobbering by old search, got:\n%s", edits[0].Text)
+	}
+	city, _ := store.GetUserCity(context.Background(), 1)
+	if city != domain.CityBelarus {
+		t.Fatalf("expected user city updated to %q, got %q", domain.CityBelarus, city)
+	}
+}

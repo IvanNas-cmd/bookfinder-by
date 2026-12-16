@@ -2,6 +2,8 @@ package bot
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"log/slog"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -17,8 +20,11 @@ import (
 )
 
 const (
-	maxCachedUserResults = 1000
-	userResultTTL        = time.Hour
+	maxSearchSessions     = 2000
+	searchSessionTTL      = 2 * time.Hour
+	inlineQueryTimeout    = 8 * time.Second
+	typingRefreshInterval = 4 * time.Second
+	maxCallbackDataBytes  = 64
 )
 
 // BookFinder is the search service interface consumed by the Telegram handler.
@@ -34,9 +40,11 @@ type UserStore interface {
 	SetUserLang(ctx context.Context, userID int64, lang string) error
 	AddFavorite(ctx context.Context, userID int64, title, url string) error
 	ListFavorites(ctx context.Context, userID int64, limit int) ([]domain.FavoriteBook, error)
+	DeleteFavorite(ctx context.Context, userID, favID int64) (bool, error)
 }
 
-type cachedUserResult struct {
+type searchSession struct {
+	userID  int64
 	res     domain.SearchResult
 	savedAt time.Time
 }
@@ -48,8 +56,11 @@ type Handler struct {
 	limiter *RateLimiter
 	logger  *slog.Logger
 
-	mu          sync.RWMutex
-	lastResults map[int64]cachedUserResult
+	mu             sync.RWMutex
+	sessions       map[string]searchSession
+	maxSess        int
+	sessTTL        time.Duration
+	typingInterval time.Duration
 }
 
 // NewHandler creates a Telegram bot handler.
@@ -58,11 +69,14 @@ func NewHandler(finder BookFinder, store UserStore, logger *slog.Logger) *Handle
 		logger = slog.Default()
 	}
 	return &Handler{
-		finder:      finder,
-		store:       store,
-		limiter:     NewRateLimiter(2 * time.Second),
-		logger:      logger,
-		lastResults: make(map[int64]cachedUserResult),
+		finder:         finder,
+		store:          store,
+		limiter:        NewRateLimiter(2 * time.Second),
+		logger:         logger,
+		sessions:       make(map[string]searchSession),
+		maxSess:        maxSearchSessions,
+		sessTTL:        searchSessionTTL,
+		typingInterval: typingRefreshInterval,
 	}
 }
 
@@ -73,11 +87,14 @@ func (h *Handler) Register(b *tgbot.Bot) {
 	b.RegisterHandler(tgbot.HandlerTypeMessageText, "/city", tgbot.MatchTypePrefix, h.handleCity)
 	b.RegisterHandler(tgbot.HandlerTypeMessageText, "/lang", tgbot.MatchTypePrefix, h.handleLang)
 	b.RegisterHandler(tgbot.HandlerTypeMessageText, "/favorites", tgbot.MatchTypePrefix, h.handleFavorites)
+	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "set:", tgbot.MatchTypePrefix, h.handleSettingsCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "city:", tgbot.MatchTypePrefix, h.handleCityCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "lang:", tgbot.MatchTypePrefix, h.handleLangCallback)
+	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "list:", tgbot.MatchTypePrefix, h.handleListCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "pick:", tgbot.MatchTypePrefix, h.handlePickCallback)
-	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "list:back", tgbot.MatchTypeExact, h.handleBackToListCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "fav:", tgbot.MatchTypePrefix, h.handleFavoriteCallback)
+	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "retry:", tgbot.MatchTypePrefix, h.handleRetryCallback)
+	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "retryq:", tgbot.MatchTypePrefix, h.handleRetryCallback)
 	b.RegisterHandler(tgbot.HandlerTypeCallbackQueryData, "demo:", tgbot.MatchTypePrefix, h.handleDemoCallback)
 }
 
@@ -117,7 +134,7 @@ func (h *Handler) DefaultHandler(ctx context.Context, b *tgbot.Bot, update *mode
 func (h *Handler) executeSearch(ctx context.Context, b *tgbot.Bot, userID, chatID int64, raw string) {
 	query, validationMsg := ValidateQuery(raw)
 	if validationMsg != "" {
-		_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+		h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 			ChatID: chatID,
 			Text:   validationMsg,
 		})
@@ -125,69 +142,121 @@ func (h *Handler) executeSearch(ctx context.Context, b *tgbot.Bot, userID, chatI
 	}
 
 	if !h.limiter.Allow(userID) {
-		_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+		h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 			ChatID: chatID,
 			Text:   "Подожди пару секунд перед следующим запросом.",
 		})
 		return
 	}
 
-	_, _ = b.SendChatAction(ctx, &tgbot.SendChatActionParams{
-		ChatID: chatID,
-		Action: models.ChatActionTyping,
+	h.sendTyping(ctx, b, chatID)
+	statusMsg := h.sendMsg(ctx, b, &tgbot.SendMessageParams{
+		ChatID:    chatID,
+		Text:      fmt.Sprintf("Ищу <b>%s</b> в магазинах и открытых библиотеках…", html.EscapeString(query)),
+		ParseMode: models.ParseModeHTML,
 	})
-
-	city, err := h.store.GetUserCity(ctx, userID)
-	if err != nil {
-		city = domain.CityMinsk
-	}
-	lang, err := h.store.GetUserLang(ctx, userID)
-	if err != nil {
-		lang = domain.LangAll
+	statusMsgID := 0
+	if statusMsg != nil {
+		statusMsgID = statusMsg.ID
 	}
 
+	typingCtx, stopTyping := context.WithCancel(ctx)
+	var typingWG sync.WaitGroup
+	interval := h.typingInterval
+	if interval <= 0 {
+		interval = typingRefreshInterval
+	}
+	typingWG.Add(1)
+	go func() {
+		defer typingWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-typingCtx.Done():
+				return
+			case <-ticker.C:
+				h.sendTyping(typingCtx, b, chatID)
+			}
+		}
+	}()
+
+	city := h.getUserCity(ctx, userID)
+	lang := h.getUserLang(ctx, userID)
 	res, err := h.finder.Search(ctx, query)
+	stopTyping()
+	typingWG.Wait()
+
 	if err != nil {
 		h.logger.Error("search failed", "user_id", userID, "query", query, "err", err)
-		_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+		errText := "Не удалось выполнить поиск. Попробуй повторить чуть позже."
+		if statusMsgID > 0 && h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:    chatID,
+			MessageID: statusMsgID,
+			Text:      errText,
+		}) {
+			return
+		}
+		h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 			ChatID: chatID,
-			Text:   "Не удалось выполнить поиск. Попробуй повторить чуть позже.",
+			Text:   errText,
 		})
 		return
 	}
 
-	h.saveLastResult(userID, res)
-
+	sid := h.saveSession(userID, res)
 	offers, digitals := FilterResultByLang(res, lang)
+
 	// Fast path: if exactly 1 offer matched and no separate digital choices, open its detail card immediately.
 	if len(offers) == 1 && len(digitals) == 0 {
-		h.sendOfferDetail(ctx, b, chatID, offers[0].Index, res, city)
+		showBack := len(res.Offers) > 1 || len(res.Digital) > 0
+		h.sendOfferDetail(ctx, b, chatID, sid, offers[0].Index, res, city, showBack, statusMsgID)
 		return
 	}
 
 	msg := FormatSearchList(res, city, lang)
-	_, err = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	kb := optionalMarkup(searchListKeyboard(sid, res, city, lang))
+	if statusMsgID > 0 && h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+		ChatID:             chatID,
+		MessageID:          statusMsgID,
+		Text:               msg,
+		ParseMode:          models.ParseModeHTML,
+		ReplyMarkup:        kb,
+		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+	}) {
+		return
+	}
+
+	h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 		ChatID:             chatID,
 		Text:               msg,
 		ParseMode:          models.ParseModeHTML,
-		ReplyMarkup:        searchListKeyboard(res, city, lang),
+		ReplyMarkup:        kb,
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 	})
-	if err != nil {
-		h.logger.Error("send search list failed", "err", err)
-	}
 }
 
-func (h *Handler) sendOfferDetail(ctx context.Context, b *tgbot.Bot, chatID int64, offerIdx int, res domain.SearchResult, city string) {
+func (h *Handler) sendOfferDetail(
+	ctx context.Context,
+	b *tgbot.Bot,
+	chatID int64,
+	sid string,
+	offerIdx int,
+	res domain.SearchResult,
+	city string,
+	showBack bool,
+	replaceMsgID int,
+) {
 	if offerIdx < 0 || offerIdx >= len(res.Offers) {
 		return
 	}
 	offer := res.Offers[offerIdx]
-	kb := offerDetailKeyboard(offerIdx, city)
 
+	includeHeader := true
+	photoMsgID := 0
 	if offer.CoverURL != "" {
 		caption := FormatOfferCaption(offer)
-		_, photoErr := b.SendPhoto(ctx, &tgbot.SendPhotoParams{
+		photoMsg, photoErr := b.SendPhoto(ctx, &tgbot.SendPhotoParams{
 			ChatID:    chatID,
 			Photo:     &models.InputFileString{Data: offer.CoverURL},
 			Caption:   caption,
@@ -195,33 +264,38 @@ func (h *Handler) sendOfferDetail(ctx context.Context, b *tgbot.Bot, chatID int6
 		})
 		if photoErr != nil {
 			h.logger.Warn("send cover photo failed, sending single text card", "url", offer.CoverURL, "err", photoErr)
-			_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
-				ChatID:             chatID,
-				Text:               FormatOfferDetail(offer, city, res.Digital, true),
-				ParseMode:          models.ParseModeHTML,
-				ReplyMarkup:        kb,
-				LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-			})
-			return
+		} else if photoMsg != nil {
+			includeHeader = false
+			photoMsgID = photoMsg.ID
 		}
-		// Send clean store availability + links message right under the cover.
-		_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	}
+
+	text := FormatOfferDetail(offer, city, res.Digital, includeHeader, res.FailedSources...)
+	kb := offerDetailKeyboard(sid, offerIdx, city, includeHeader, showBack, photoMsgID)
+
+	if photoMsgID == 0 && replaceMsgID > 0 {
+		if h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
-			Text:               FormatOfferDetail(offer, city, res.Digital, false),
+			MessageID:          replaceMsgID,
+			Text:               text,
 			ParseMode:          models.ParseModeHTML,
 			ReplyMarkup:        kb,
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-		})
-		return
+		}) {
+			return
+		}
 	}
 
-	_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	sent := h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 		ChatID:             chatID,
-		Text:               FormatOfferDetail(offer, city, res.Digital, true),
+		Text:               text,
 		ParseMode:          models.ParseModeHTML,
 		ReplyMarkup:        kb,
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 	})
+	if sent != nil && replaceMsgID > 0 {
+		h.deleteMsg(ctx, b, chatID, replaceMsgID)
+	}
 }
 
 func (h *Handler) handleInlineQuery(ctx context.Context, b *tgbot.Bot, iq *models.InlineQuery) {
@@ -229,7 +303,10 @@ func (h *Handler) handleInlineQuery(ctx context.Context, b *tgbot.Bot, iq *model
 	if validationMsg != "" {
 		return
 	}
-	res, err := h.finder.Search(ctx, query)
+	inlineCtx, cancel := context.WithTimeout(ctx, inlineQueryTimeout)
+	defer cancel()
+
+	res, err := h.finder.Search(inlineCtx, query)
 	if err != nil {
 		h.logger.Warn("inline search failed", "query", query, "err", err)
 		return
@@ -246,7 +323,7 @@ func (h *Handler) handleInlineQuery(ctx context.Context, b *tgbot.Bot, iq *model
 
 	article := &models.InlineQueryResultArticle{
 		ID:           "book-1",
-		Title:        truncate(res.Query, 64),
+		Title:        truncateUTF16(res.Query, 64),
 		Description:  desc,
 		ThumbnailURL: thumb,
 		InputMessageContent: &models.InputTextMessageContent{
@@ -266,55 +343,91 @@ func (h *Handler) handleInlineQuery(ctx context.Context, b *tgbot.Bot, iq *model
 	}
 }
 
-func (h *Handler) saveLastResult(userID int64, res domain.SearchResult) {
+func (h *Handler) saveSession(userID int64, res domain.SearchResult) string {
 	now := time.Now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if len(h.lastResults) >= maxCachedUserResults {
-		for k, v := range h.lastResults {
-			if now.Sub(v.savedAt) > userResultTTL {
-				delete(h.lastResults, k)
+	maxCap := h.maxSess
+	if maxCap <= 0 {
+		maxCap = maxSearchSessions
+	}
+	ttl := h.sessTTL
+	if ttl <= 0 {
+		ttl = searchSessionTTL
+	}
+
+	if len(h.sessions) >= maxCap {
+		for id, sess := range h.sessions {
+			if now.Sub(sess.savedAt) > ttl {
+				delete(h.sessions, id)
 			}
 		}
-		if len(h.lastResults) >= maxCachedUserResults {
-			clear(h.lastResults)
+		for len(h.sessions) >= maxCap {
+			var oldestID string
+			var oldestTS time.Time
+			first := true
+			for id, sess := range h.sessions {
+				if first || sess.savedAt.Before(oldestTS) {
+					oldestID = id
+					oldestTS = sess.savedAt
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(h.sessions, oldestID)
 		}
 	}
-	h.lastResults[userID] = cachedUserResult{res: res, savedAt: now}
+
+	sid := newSessionID()
+	for _, dup := h.sessions[sid]; dup; _, dup = h.sessions[sid] {
+		sid = newSessionID()
+	}
+	h.sessions[sid] = searchSession{
+		userID:  userID,
+		res:     res,
+		savedAt: now,
+	}
+	return sid
 }
 
-func (h *Handler) getLastResult(userID int64) (domain.SearchResult, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	entry, ok := h.lastResults[userID]
-	if !ok || time.Since(entry.savedAt) > userResultTTL {
+func (h *Handler) getSession(userID int64, sid string) (domain.SearchResult, bool) {
+	if sid == "" {
 		return domain.SearchResult{}, false
 	}
-	return entry.res, true
+	ttl := h.sessTTL
+	if ttl <= 0 {
+		ttl = searchSessionTTL
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sess, ok := h.sessions[sid]
+	if !ok || sess.userID != userID || time.Since(sess.savedAt) > ttl {
+		return domain.SearchResult{}, false
+	}
+	return sess.res, true
+}
+
+func newSessionID() string {
+	var buf [4]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("%08x", uint32(time.Now().UnixNano()))
+	}
+	return hex.EncodeToString(buf[:])
 }
 
 func (h *Handler) handleStart(ctx context.Context, b *tgbot.Bot, update *models.Update) {
 	if update.Message == nil || update.Message.From == nil {
 		return
 	}
-	city, _ := h.store.GetUserCity(ctx, update.Message.From.ID)
-	lang, _ := h.store.GetUserLang(ctx, update.Message.From.ID)
+	city := h.getUserCity(ctx, update.Message.From.ID)
+	lang := h.getUserLang(ctx, update.Message.From.ID)
 
-	welcome := strings.Join([]string{
-		"<b>BookFinder BY</b> — поиск книг в книжных магазинах Минска/Беларуси (включая книги <b>в оригинале на английском</b>) и легальных бесплатных версий.",
-		"",
-		"<b>Как пользоваться:</b>",
-		"1. Напиши название или автора (например, <code>Идиот</code> или <code>Harry Potter</code>).",
-		"2. Выбери нужное издание из короткого списка.",
-		"3. Получи обложку, описание, точные адреса в Минске и ссылки на открытые библиотеки.",
-		"",
-		fmt.Sprintf("Текущие настройки: <i>%s · %s</i>", cityLabel(city), langFilterLabel(lang)),
-	}, "\n")
-
-	_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 		ChatID:      update.Message.Chat.ID,
-		Text:        welcome,
+		Text:        welcomeText(city, lang),
 		ParseMode:   models.ParseModeHTML,
 		ReplyMarkup: startKeyboard(city, lang),
 	})
@@ -324,12 +437,12 @@ func (h *Handler) handleCity(ctx context.Context, b *tgbot.Bot, update *models.U
 	if update.Message == nil || update.Message.From == nil {
 		return
 	}
-	city, _ := h.store.GetUserCity(ctx, update.Message.From.ID)
-	_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	city := h.getUserCity(ctx, update.Message.From.ID)
+	h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 		ChatID:      update.Message.Chat.ID,
 		Text:        fmt.Sprintf("Текущий регион поиска магазинов: <b>%s</b>.\nВыбери нужный:", cityLabel(city)),
 		ParseMode:   models.ParseModeHTML,
-		ReplyMarkup: cityKeyboard(),
+		ReplyMarkup: cityKeyboard(city),
 	})
 }
 
@@ -337,12 +450,12 @@ func (h *Handler) handleLang(ctx context.Context, b *tgbot.Bot, update *models.U
 	if update.Message == nil || update.Message.From == nil {
 		return
 	}
-	lang, _ := h.store.GetUserLang(ctx, update.Message.From.ID)
-	_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	lang := h.getUserLang(ctx, update.Message.From.ID)
+	h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 		ChatID:      update.Message.Chat.ID,
 		Text:        fmt.Sprintf("Текущий фильтр языка: <b>%s</b>.\nВыбери режим:", langFilterLabel(lang)),
 		ParseMode:   models.ParseModeHTML,
-		ReplyMarkup: langKeyboard(),
+		ReplyMarkup: langKeyboard(lang),
 	})
 }
 
@@ -352,27 +465,108 @@ func (h *Handler) handleFavorites(ctx context.Context, b *tgbot.Bot, update *mod
 	}
 	favs, err := h.store.ListFavorites(ctx, update.Message.From.ID, 20)
 	if err != nil {
-		h.logger.Error("list favorites failed", "err", err)
+		h.logger.Error("list favorites failed", "user_id", update.Message.From.ID, "err", err)
+		h.sendMsg(ctx, b, &tgbot.SendMessageParams{
+			ChatID: update.Message.Chat.ID,
+			Text:   "Не удалось загрузить избранное. Попробуй позже.",
+		})
 		return
 	}
 	if len(favs) == 0 {
-		_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+		h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 			ChatID: update.Message.Chat.ID,
 			Text:   "В избранном пока пусто. Открой любую книгу и нажми «В избранное».",
 		})
 		return
 	}
-	var sb strings.Builder
-	sb.WriteString("<b>Избранные книги:</b>\n\n")
-	for i, f := range favs {
-		fmt.Fprintf(&sb, "%d. <a href=\"%s\">%s</a>\n", i+1, html.EscapeString(f.URL), html.EscapeString(f.Title))
-	}
-	_, _ = b.SendMessage(ctx, &tgbot.SendMessageParams{
+	text, shown := FormatFavoritesList(favs)
+	h.sendMsg(ctx, b, &tgbot.SendMessageParams{
 		ChatID:             update.Message.Chat.ID,
-		Text:               sb.String(),
+		Text:               text,
 		ParseMode:          models.ParseModeHTML,
+		ReplyMarkup:        optionalMarkup(favoritesKeyboard(shown)),
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 	})
+}
+
+func (h *Handler) handleSettingsCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
+	if update.CallbackQuery == nil {
+		return
+	}
+	cb := update.CallbackQuery
+
+	switch {
+	case strings.HasPrefix(cb.Data, "set:c:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "set:c:"), ":")
+		if len(parts) != 2 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		screen := parts[0]
+		targetCity := decodeCityCode(parts[1])
+		if err := h.store.SetUserCity(ctx, cb.From.ID, targetCity); err != nil {
+			h.logger.Warn("set user city failed", "user_id", cb.From.ID, "err", err)
+		}
+		h.answerCB(ctx, b, cb.ID, "Регион обновлён", false)
+		if cb.Message.Message == nil {
+			return
+		}
+		if screen == "s" {
+			lang := h.getUserLang(ctx, cb.From.ID)
+			h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+				ChatID:      cb.Message.Message.Chat.ID,
+				MessageID:   cb.Message.Message.ID,
+				Text:        welcomeText(targetCity, lang),
+				ParseMode:   models.ParseModeHTML,
+				ReplyMarkup: startKeyboard(targetCity, lang),
+			})
+			return
+		}
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:      cb.Message.Message.Chat.ID,
+			MessageID:   cb.Message.Message.ID,
+			Text:        fmt.Sprintf("Текущий регион поиска магазинов: <b>%s</b>.\nВыбери нужный:", cityLabel(targetCity)),
+			ParseMode:   models.ParseModeHTML,
+			ReplyMarkup: cityKeyboard(targetCity),
+		})
+
+	case strings.HasPrefix(cb.Data, "set:l:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "set:l:"), ":")
+		if len(parts) != 2 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		screen := parts[0]
+		targetLang := decodeLangCode(parts[1])
+		if err := h.store.SetUserLang(ctx, cb.From.ID, targetLang); err != nil {
+			h.logger.Warn("set user lang failed", "user_id", cb.From.ID, "err", err)
+		}
+		h.answerCB(ctx, b, cb.ID, "Фильтр языка обновлён", false)
+		if cb.Message.Message == nil {
+			return
+		}
+		if screen == "s" {
+			city := h.getUserCity(ctx, cb.From.ID)
+			h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+				ChatID:      cb.Message.Message.Chat.ID,
+				MessageID:   cb.Message.Message.ID,
+				Text:        welcomeText(city, targetLang),
+				ParseMode:   models.ParseModeHTML,
+				ReplyMarkup: startKeyboard(city, targetLang),
+			})
+			return
+		}
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:      cb.Message.Message.Chat.ID,
+			MessageID:   cb.Message.Message.ID,
+			Text:        fmt.Sprintf("Текущий фильтр языка: <b>%s</b>.\nВыбери режим:", langFilterLabel(targetLang)),
+			ParseMode:   models.ParseModeHTML,
+			ReplyMarkup: langKeyboard(targetLang),
+		})
+
+	default:
+		h.answerCB(ctx, b, cb.ID, "Неизвестная настройка.", false)
+	}
 }
 
 func (h *Handler) handleCityCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
@@ -380,38 +574,20 @@ func (h *Handler) handleCityCallback(ctx context.Context, b *tgbot.Bot, update *
 		return
 	}
 	cb := update.CallbackQuery
-	targetCity := strings.TrimPrefix(cb.Data, "city:")
-	if targetCity != domain.CityMinsk && targetCity != domain.CityBelarus {
-		targetCity = domain.CityMinsk
+	targetCity := decodeCityCode(strings.TrimPrefix(cb.Data, "city:"))
+	if err := h.store.SetUserCity(ctx, cb.From.ID, targetCity); err != nil {
+		h.logger.Warn("set user city failed", "user_id", cb.From.ID, "err", err)
 	}
-	_ = h.store.SetUserCity(ctx, cb.From.ID, targetCity)
+	h.answerCB(ctx, b, cb.ID, "Регион обновлён", false)
 
-	_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-		CallbackQueryID: cb.ID,
-		Text:            "Регион обновлён",
-	})
-
-	last, hasLast := h.getLastResult(cb.From.ID)
-	lang, _ := h.store.GetUserLang(ctx, cb.From.ID)
 	if cb.Message.Message != nil {
-		if hasLast {
-			_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-				ChatID:             cb.Message.Message.Chat.ID,
-				MessageID:          cb.Message.Message.ID,
-				Text:               FormatSearchList(last, targetCity, lang),
-				ParseMode:          models.ParseModeHTML,
-				ReplyMarkup:        searchListKeyboard(last, targetCity, lang),
-				LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-			})
-		} else {
-			_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-				ChatID:      cb.Message.Message.Chat.ID,
-				MessageID:   cb.Message.Message.ID,
-				Text:        fmt.Sprintf("Текущий регион поиска: <b>%s</b>.\nНапиши название книги или автора.", cityLabel(targetCity)),
-				ParseMode:   models.ParseModeHTML,
-				ReplyMarkup: cityKeyboard(),
-			})
-		}
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:      cb.Message.Message.Chat.ID,
+			MessageID:   cb.Message.Message.ID,
+			Text:        fmt.Sprintf("Текущий регион поиска магазинов: <b>%s</b>.\nВыбери нужный:", cityLabel(targetCity)),
+			ParseMode:   models.ParseModeHTML,
+			ReplyMarkup: cityKeyboard(targetCity),
+		})
 	}
 }
 
@@ -420,131 +596,226 @@ func (h *Handler) handleLangCallback(ctx context.Context, b *tgbot.Bot, update *
 		return
 	}
 	cb := update.CallbackQuery
-	targetLang := strings.TrimPrefix(cb.Data, "lang:")
-	if targetLang != domain.LangEN {
-		targetLang = domain.LangAll
+	targetLang := decodeLangCode(strings.TrimPrefix(cb.Data, "lang:"))
+	if err := h.store.SetUserLang(ctx, cb.From.ID, targetLang); err != nil {
+		h.logger.Warn("set user lang failed", "user_id", cb.From.ID, "err", err)
 	}
-	_ = h.store.SetUserLang(ctx, cb.From.ID, targetLang)
+	h.answerCB(ctx, b, cb.ID, "Фильтр языка обновлён", false)
 
-	_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-		CallbackQueryID: cb.ID,
-		Text:            "Фильтр языка обновлён",
-	})
-
-	last, hasLast := h.getLastResult(cb.From.ID)
-	city, _ := h.store.GetUserCity(ctx, cb.From.ID)
 	if cb.Message.Message != nil {
-		if hasLast {
-			_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-				ChatID:             cb.Message.Message.Chat.ID,
-				MessageID:          cb.Message.Message.ID,
-				Text:               FormatSearchList(last, city, targetLang),
-				ParseMode:          models.ParseModeHTML,
-				ReplyMarkup:        searchListKeyboard(last, city, targetLang),
-				LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-			})
-		} else {
-			_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-				ChatID:      cb.Message.Message.Chat.ID,
-				MessageID:   cb.Message.Message.ID,
-				Text:        fmt.Sprintf("Фильтр языка: <b>%s</b>.\nНапиши название книги или автора.", langFilterLabel(targetLang)),
-				ParseMode:   models.ParseModeHTML,
-				ReplyMarkup: langKeyboard(),
-			})
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:      cb.Message.Message.Chat.ID,
+			MessageID:   cb.Message.Message.ID,
+			Text:        fmt.Sprintf("Текущий фильтр языка: <b>%s</b>.\nВыбери режим:", langFilterLabel(targetLang)),
+			ParseMode:   models.ParseModeHTML,
+			ReplyMarkup: langKeyboard(targetLang),
+		})
+	}
+}
+
+func (h *Handler) handleListCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
+	if update.CallbackQuery == nil {
+		return
+	}
+	cb := update.CallbackQuery
+	if cb.Message.Message == nil {
+		h.answerCB(ctx, b, cb.ID, "Сообщение устарело — введи название книги ещё раз.", true)
+		return
+	}
+	chatID := cb.Message.Message.Chat.ID
+	msgID := cb.Message.Message.ID
+
+	switch {
+	case strings.HasPrefix(cb.Data, "list:b:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:b:"), ":")
+		if len(parts) != 2 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
 		}
+		sid := parts[0]
+		photoMsgID, err := strconv.Atoi(parts[1])
+		if err != nil {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, false)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "", false)
+		if photoMsgID > 0 {
+			h.deleteMsg(ctx, b, chatID, photoMsgID)
+		}
+		city := h.getUserCity(ctx, cb.From.ID)
+		lang := h.getUserLang(ctx, cb.From.ID)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:             chatID,
+			MessageID:          msgID,
+			Text:               FormatSearchList(res, city, lang),
+			ParseMode:          models.ParseModeHTML,
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, lang)),
+			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+		})
+
+	case strings.HasPrefix(cb.Data, "list:c:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:c:"), ":")
+		if len(parts) != 2 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		sid := parts[0]
+		targetCity := decodeCityCode(parts[1])
+		if err := h.store.SetUserCity(ctx, cb.From.ID, targetCity); err != nil {
+			h.logger.Warn("set user city failed", "user_id", cb.From.ID, "err", err)
+		}
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "Регион обновлён", false)
+		lang := h.getUserLang(ctx, cb.From.ID)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:             chatID,
+			MessageID:          msgID,
+			Text:               FormatSearchList(res, targetCity, lang),
+			ParseMode:          models.ParseModeHTML,
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, targetCity, lang)),
+			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+		})
+
+	case strings.HasPrefix(cb.Data, "list:l:"):
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "list:l:"), ":")
+		if len(parts) != 2 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		sid := parts[0]
+		targetLang := decodeLangCode(parts[1])
+		if err := h.store.SetUserLang(ctx, cb.From.ID, targetLang); err != nil {
+			h.logger.Warn("set user lang failed", "user_id", cb.From.ID, "err", err)
+		}
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "Фильтр языка обновлён", false)
+		city := h.getUserCity(ctx, cb.From.ID)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:             chatID,
+			MessageID:          msgID,
+			Text:               FormatSearchList(res, city, targetLang),
+			ParseMode:          models.ParseModeHTML,
+			ReplyMarkup:        optionalMarkup(searchListKeyboard(sid, res, city, targetLang)),
+			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
+		})
+
+	default:
+		h.handleExpiredCallback(ctx, b, cb, false)
 	}
 }
 
 func (h *Handler) handlePickCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
-	if update.CallbackQuery == nil || update.CallbackQuery.Message.Message == nil {
+	if update.CallbackQuery == nil {
 		return
 	}
 	cb := update.CallbackQuery
-	last, ok := h.getLastResult(cb.From.ID)
-	if !ok {
-		_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-			CallbackQueryID: cb.ID,
-			Text:            "Результаты устарели — введи название книги ещё раз.",
-		})
+	if cb.Message.Message == nil {
+		h.answerCB(ctx, b, cb.ID, "Сообщение устарело — введи название книги ещё раз.", true)
 		return
 	}
-	_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID})
-
-	city, _ := h.store.GetUserCity(ctx, cb.From.ID)
 	chatID := cb.Message.Message.Chat.ID
+	msgID := cb.Message.Message.ID
 
 	switch {
 	case strings.HasPrefix(cb.Data, "pick:o:"):
-		idx, err := strconv.Atoi(strings.TrimPrefix(cb.Data, "pick:o:"))
-		if err != nil || idx < 0 || idx >= len(last.Offers) {
+		sid, idx, ok := parseSIDIndex(strings.TrimPrefix(cb.Data, "pick:o:"))
+		if !ok {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
 			return
 		}
-		h.sendOfferDetail(ctx, b, chatID, idx, last, city)
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		if idx < 0 || idx >= len(res.Offers) {
+			h.answerCB(ctx, b, cb.ID, "Издание не найдено.", false)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "", false)
+		city := h.getUserCity(ctx, cb.From.ID)
+		h.sendOfferDetail(ctx, b, chatID, sid, idx, res, city, true, msgID)
+
 	case strings.HasPrefix(cb.Data, "pick:d:"):
-		idx, err := strconv.Atoi(strings.TrimPrefix(cb.Data, "pick:d:"))
-		if err != nil || idx < 0 || idx >= len(last.Digital) {
+		sid, idx, ok := parseSIDIndex(strings.TrimPrefix(cb.Data, "pick:d:"))
+		if !ok {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
 			return
 		}
-		_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		if idx < 0 || idx >= len(res.Digital) {
+			h.answerCB(ctx, b, cb.ID, "Издание не найдено.", false)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "", false)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
-			MessageID:          cb.Message.Message.ID,
-			Text:               FormatDigitalDetail(last.Digital[idx]),
+			MessageID:          msgID,
+			Text:               FormatDigitalDetail(res.Digital[idx]),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        digitalDetailKeyboard(idx),
+			ReplyMarkup:        digitalDetailKeyboard(sid, idx),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
-	case strings.HasPrefix(cb.Data, "pick:city:"):
-		// Switch city directly on an open offer detail card: pick:city:<belarus|minsk>:<offerIdx>
-		parts := strings.Split(strings.TrimPrefix(cb.Data, "pick:city:"), ":")
-		if len(parts) != 2 {
+
+	case strings.HasPrefix(cb.Data, "pick:c:"):
+		// pick:c:<sid>:<m|b>:<idx>:<hdr>:<back>:<photoID>
+		parts := strings.Split(strings.TrimPrefix(cb.Data, "pick:c:"), ":")
+		if len(parts) != 6 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
 			return
 		}
-		targetCity := parts[0]
-		if targetCity != domain.CityBelarus {
-			targetCity = domain.CityMinsk
-		}
-		idx, err := strconv.Atoi(parts[1])
-		if err != nil || idx < 0 || idx >= len(last.Offers) {
+		sid := parts[0]
+		targetCity := decodeCityCode(parts[1])
+		idx, err1 := strconv.Atoi(parts[2])
+		includeHeader := parts[3] == "1"
+		showBack := parts[4] == "1"
+		photoMsgID, err2 := strconv.Atoi(parts[5])
+		if err1 != nil || err2 != nil {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
 			return
 		}
-		_ = h.store.SetUserCity(ctx, cb.From.ID, targetCity)
-		_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, false)
+			return
+		}
+		if idx < 0 || idx >= len(res.Offers) {
+			h.answerCB(ctx, b, cb.ID, "Издание не найдено.", false)
+			return
+		}
+		if err := h.store.SetUserCity(ctx, cb.From.ID, targetCity); err != nil {
+			h.logger.Warn("set user city failed", "user_id", cb.From.ID, "err", err)
+		}
+		h.answerCB(ctx, b, cb.ID, "Регион обновлён", false)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
 			ChatID:             chatID,
-			MessageID:          cb.Message.Message.ID,
-			Text:               FormatOfferDetail(last.Offers[idx], targetCity, last.Digital, last.Offers[idx].CoverURL == ""),
+			MessageID:          msgID,
+			Text:               FormatOfferDetail(res.Offers[idx], targetCity, res.Digital, includeHeader, res.FailedSources...),
 			ParseMode:          models.ParseModeHTML,
-			ReplyMarkup:        offerDetailKeyboard(idx, targetCity),
+			ReplyMarkup:        offerDetailKeyboard(sid, idx, targetCity, includeHeader, showBack, photoMsgID),
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
-	}
-}
 
-func (h *Handler) handleBackToListCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
-	if update.CallbackQuery == nil || update.CallbackQuery.Message.Message == nil {
-		return
+	default:
+		h.handleExpiredCallback(ctx, b, cb, false)
 	}
-	cb := update.CallbackQuery
-	last, ok := h.getLastResult(cb.From.ID)
-	if !ok {
-		_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-			CallbackQueryID: cb.ID,
-			Text:            "Введи новый запрос для поиска.",
-		})
-		return
-	}
-	_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID})
-
-	city, _ := h.store.GetUserCity(ctx, cb.From.ID)
-	lang, _ := h.store.GetUserLang(ctx, cb.From.ID)
-
-	_, _ = b.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-		ChatID:             cb.Message.Message.Chat.ID,
-		MessageID:          cb.Message.Message.ID,
-		Text:               FormatSearchList(last, city, lang),
-		ParseMode:          models.ParseModeHTML,
-		ReplyMarkup:        searchListKeyboard(last, city, lang),
-		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
-	})
 }
 
 func (h *Handler) handleFavoriteCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
@@ -552,11 +823,50 @@ func (h *Handler) handleFavoriteCallback(ctx context.Context, b *tgbot.Bot, upda
 		return
 	}
 	cb := update.CallbackQuery
-	last, ok := h.getLastResult(cb.From.ID)
-	if !ok {
-		_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-			CallbackQueryID: cb.ID,
-			Text:            "Сначала выполни поиск книги.",
+
+	if strings.HasPrefix(cb.Data, "fav:del:") {
+		favID, err := strconv.ParseInt(strings.TrimPrefix(cb.Data, "fav:del:"), 10, 64)
+		if err != nil || favID <= 0 {
+			h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+			return
+		}
+		deleted, err := h.store.DeleteFavorite(ctx, cb.From.ID, favID)
+		if err != nil {
+			h.logger.Error("delete favorite failed", "user_id", cb.From.ID, "fav_id", favID, "err", err)
+			h.answerCB(ctx, b, cb.ID, "Не удалось удалить из избранного. Попробуй позже.", true)
+			return
+		}
+		notice := "Удалено из избранного"
+		if !deleted {
+			notice = "Уже удалено"
+		}
+		h.answerCB(ctx, b, cb.ID, notice, false)
+
+		if cb.Message.Message == nil {
+			return
+		}
+		favs, err := h.store.ListFavorites(ctx, cb.From.ID, 20)
+		if err != nil {
+			h.logger.Error("list favorites after delete failed", "user_id", cb.From.ID, "err", err)
+			return
+		}
+		if len(favs) == 0 {
+			h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+				ChatID:      cb.Message.Message.Chat.ID,
+				MessageID:   cb.Message.Message.ID,
+				Text:        "В избранном пока пусто. Открой любую книгу и нажми «В избранное».",
+				ReplyMarkup: &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}},
+			})
+			return
+		}
+		text, shown := FormatFavoritesList(favs)
+		h.editMsg(ctx, b, &tgbot.EditMessageTextParams{
+			ChatID:             cb.Message.Message.Chat.ID,
+			MessageID:          cb.Message.Message.ID,
+			Text:               text,
+			ParseMode:          models.ParseModeHTML,
+			ReplyMarkup:        optionalMarkup(favoritesKeyboard(shown)),
+			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		})
 		return
 	}
@@ -564,56 +874,263 @@ func (h *Handler) handleFavoriteCallback(ctx context.Context, b *tgbot.Bot, upda
 	var title, link string
 	switch {
 	case strings.HasPrefix(cb.Data, "fav:o:"):
-		if idx, err := strconv.Atoi(strings.TrimPrefix(cb.Data, "fav:o:")); err == nil && idx >= 0 && idx < len(last.Offers) {
-			title, link = last.Offers[idx].Title, last.Offers[idx].URL
+		sid, idx, ok := parseSIDIndex(strings.TrimPrefix(cb.Data, "fav:o:"))
+		if !ok {
+			h.answerCB(ctx, b, cb.ID, "Кнопка устарела — введи название книги ещё раз.", false)
+			return
 		}
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, false)
+			return
+		}
+		if idx >= 0 && idx < len(res.Offers) {
+			title, link = res.Offers[idx].Title, res.Offers[idx].URL
+		}
+
 	case strings.HasPrefix(cb.Data, "fav:d:"):
-		if idx, err := strconv.Atoi(strings.TrimPrefix(cb.Data, "fav:d:")); err == nil && idx >= 0 && idx < len(last.Digital) {
-			title = last.Digital[idx].Title
-			link = last.Digital[idx].PDFURL
+		sid, idx, ok := parseSIDIndex(strings.TrimPrefix(cb.Data, "fav:d:"))
+		if !ok {
+			h.answerCB(ctx, b, cb.ID, "Кнопка устарела — введи название книги ещё раз.", false)
+			return
+		}
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, false)
+			return
+		}
+		if idx >= 0 && idx < len(res.Digital) {
+			d := res.Digital[idx]
+			title = d.Title
+			link = d.PDFURL
 			if link == "" {
-				link = last.Digital[idx].ReaderURL
+				link = d.EPUBURL
+			}
+			if link == "" {
+				link = d.ReaderURL
 			}
 		}
+
 	default:
-		if len(last.Offers) > 0 {
-			title, link = last.Offers[0].Title, last.Offers[0].URL
-		} else if len(last.Digital) > 0 {
-			title = last.Digital[0].Title
-			link = last.Digital[0].ReaderURL
-		}
+		h.answerCB(ctx, b, cb.ID, "Кнопка устарела — введи название книги ещё раз.", false)
+		return
 	}
 
 	if link == "" {
-		_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-			CallbackQueryID: cb.ID,
-			Text:            "Нечего сохранять.",
-		})
+		h.answerCB(ctx, b, cb.ID, "Нечего сохранять.", false)
 		return
 	}
 
 	if err := h.store.AddFavorite(ctx, cb.From.ID, title, link); err != nil {
-		h.logger.Error("add favorite failed", "err", err)
+		h.logger.Error("add favorite failed", "user_id", cb.From.ID, "err", err)
+		h.answerCB(ctx, b, cb.ID, "Не удалось сохранить, попробуй позже.", true)
+		return
 	}
-	_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
-		CallbackQueryID: cb.ID,
-		Text:            "Сохранено в /favorites",
-	})
+	h.answerCB(ctx, b, cb.ID, "Сохранено в /favorites", false)
 }
 
-func (h *Handler) handleDemoCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
-	if update.CallbackQuery == nil || update.CallbackQuery.Message.Message == nil {
+func (h *Handler) handleRetryCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
+	if update.CallbackQuery == nil {
 		return
 	}
 	cb := update.CallbackQuery
+	if cb.Message.Message == nil {
+		h.answerCB(ctx, b, cb.ID, "Сообщение устарело — введи название книги ещё раз.", true)
+		return
+	}
+	chatID := cb.Message.Message.Chat.ID
+
+	switch {
+	case strings.HasPrefix(cb.Data, "retry:"):
+		sid := strings.TrimPrefix(cb.Data, "retry:")
+		res, found := h.getSession(cb.From.ID, sid)
+		if !found {
+			h.handleExpiredCallback(ctx, b, cb, true)
+			return
+		}
+		h.answerCB(ctx, b, cb.ID, "Повторяю поиск…", false)
+		h.executeSearch(ctx, b, cb.From.ID, chatID, res.Query)
+
+	case strings.HasPrefix(cb.Data, "retryq:"):
+		query := strings.TrimPrefix(cb.Data, "retryq:")
+		h.answerCB(ctx, b, cb.ID, "Повторяю поиск…", false)
+		h.executeSearch(ctx, b, cb.From.ID, chatID, query)
+
+	default:
+		h.answerCB(ctx, b, cb.ID, "Некорректная кнопка.", false)
+	}
+}
+
+func (h *Handler) handleDemoCallback(ctx context.Context, b *tgbot.Bot, update *models.Update) {
+	if update.CallbackQuery == nil {
+		return
+	}
+	cb := update.CallbackQuery
+	if cb.Message.Message == nil {
+		h.answerCB(ctx, b, cb.ID, "Сообщение устарело — вызови /start ещё раз.", true)
+		return
+	}
 	query := strings.TrimPrefix(cb.Data, "demo:")
-	_, _ = b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID})
+	h.answerCB(ctx, b, cb.ID, "", false)
 	h.executeSearch(ctx, b, cb.From.ID, cb.Message.Message.Chat.ID, query)
 }
 
-func searchListKeyboard(res domain.SearchResult, cityFilter, langFilter string) *models.InlineKeyboardMarkup {
+func (h *Handler) handleExpiredCallback(ctx context.Context, b *tgbot.Bot, cb *models.CallbackQuery, canExtractQuery bool) {
+	h.answerCB(ctx, b, cb.ID, "Результаты поиска устарели. Нажми «Повторить поиск» или отправь название книги.", true)
+	if cb.Message.Message == nil {
+		return
+	}
+	var kb models.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}}
+	if canExtractQuery {
+		if q := extractQueryFromMessageText(cb.Message.Message.Text); q != "" {
+			kb = expiredKeyboard(q)
+		}
+	}
+	h.editMarkup(ctx, b, &tgbot.EditMessageReplyMarkupParams{
+		ChatID:      cb.Message.Message.Chat.ID,
+		MessageID:   cb.Message.Message.ID,
+		ReplyMarkup: kb,
+	})
+}
+
+func extractQueryFromMessageText(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		clean, msg := ValidateQuery(line)
+		if msg == "" {
+			return clean
+		}
+		return ""
+	}
+	return ""
+}
+
+func (h *Handler) getUserCity(ctx context.Context, userID int64) string {
+	city, err := h.store.GetUserCity(ctx, userID)
+	if err != nil {
+		h.logger.Warn("get user city failed", "user_id", userID, "err", err)
+		return domain.CityMinsk
+	}
+	if city != domain.CityBelarus {
+		return domain.CityMinsk
+	}
+	return city
+}
+
+func (h *Handler) getUserLang(ctx context.Context, userID int64) string {
+	lang, err := h.store.GetUserLang(ctx, userID)
+	if err != nil {
+		h.logger.Warn("get user lang failed", "user_id", userID, "err", err)
+		return domain.LangAll
+	}
+	if lang != domain.LangEN {
+		return domain.LangAll
+	}
+	return lang
+}
+
+func (h *Handler) sendMsg(ctx context.Context, b *tgbot.Bot, params *tgbot.SendMessageParams) *models.Message {
+	msg, err := b.SendMessage(ctx, params)
+	if err != nil {
+		h.logger.Warn("telegram sendMessage failed", "chat_id", params.ChatID, "err", err)
+		return nil
+	}
+	return msg
+}
+
+func isMessageNotModified(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "message is not modified")
+}
+
+func (h *Handler) editMsg(ctx context.Context, b *tgbot.Bot, params *tgbot.EditMessageTextParams) bool {
+	if _, err := b.EditMessageText(ctx, params); err != nil {
+		if isMessageNotModified(err) {
+			return true
+		}
+		h.logger.Warn("telegram editMessageText failed", "chat_id", params.ChatID, "msg_id", params.MessageID, "err", err)
+		return false
+	}
+	return true
+}
+
+func (h *Handler) editMarkup(ctx context.Context, b *tgbot.Bot, params *tgbot.EditMessageReplyMarkupParams) {
+	if _, err := b.EditMessageReplyMarkup(ctx, params); err != nil && !isMessageNotModified(err) {
+		h.logger.Warn("telegram editMessageReplyMarkup failed", "chat_id", params.ChatID, "msg_id", params.MessageID, "err", err)
+	}
+}
+
+func (h *Handler) deleteMsg(ctx context.Context, b *tgbot.Bot, chatID int64, msgID int) {
+	if msgID <= 0 {
+		return
+	}
+	if _, err := b.DeleteMessage(ctx, &tgbot.DeleteMessageParams{ChatID: chatID, MessageID: msgID}); err != nil {
+		h.logger.Warn("telegram deleteMessage failed", "chat_id", chatID, "msg_id", msgID, "err", err)
+	}
+}
+
+func (h *Handler) answerCB(ctx context.Context, b *tgbot.Bot, cbID, text string, showAlert bool) {
+	if _, err := b.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{
+		CallbackQueryID: cbID,
+		Text:            text,
+		ShowAlert:       showAlert,
+	}); err != nil {
+		h.logger.Warn("telegram answerCallbackQuery failed", "cb_id", cbID, "err", err)
+	}
+}
+
+func (h *Handler) sendTyping(ctx context.Context, b *tgbot.Bot, chatID int64) {
+	if _, err := b.SendChatAction(ctx, &tgbot.SendChatActionParams{
+		ChatID: chatID,
+		Action: models.ChatActionTyping,
+	}); err != nil {
+		h.logger.Warn("telegram sendChatAction failed", "chat_id", chatID, "err", err)
+	}
+}
+
+func welcomeText(city, lang string) string {
+	return strings.Join([]string{
+		"<b>BookFinder BY</b> — поиск книг в книжных магазинах Минска/Беларуси (включая книги <b>в оригинале на английском</b>) и легальных бесплатных версий.",
+		"",
+		"<b>Как пользоваться:</b>",
+		"1. Напиши название или автора (например, <code>Идиот</code> или <code>Harry Potter</code>).",
+		"2. Выбери нужное издание из короткого списка.",
+		"3. Получи обложку, описание, точные адреса в Минске и ссылки на открытые библиотеки.",
+		"",
+		fmt.Sprintf("Текущие настройки: <i>%s · %s</i>", cityLabel(city), langFilterLabel(lang)),
+	}, "\n")
+}
+
+func searchListKeyboard(sid string, res domain.SearchResult, cityFilter, langFilter string) *models.InlineKeyboardMarkup {
 	offers, digitals := FilterResultByLang(res, langFilter)
 	var rows [][]models.InlineKeyboardButton
+
+	if len(offers) == 0 && len(digitals) == 0 {
+		if langFilter == domain.LangEN && (len(res.Offers) > 0 || len(res.Digital) > 0) {
+			totalOther := len(res.Offers) + len(res.Digital)
+			rows = append(rows, []models.InlineKeyboardButton{{
+				Text:         fmt.Sprintf("Показать все языки (%d)", totalOther),
+				CallbackData: fmt.Sprintf("list:l:%s:a", sid),
+			}})
+		} else if langFilter == domain.LangEN {
+			rows = append(rows, []models.InlineKeyboardButton{{
+				Text:         "Сбросить фильтр (все языки)",
+				CallbackData: fmt.Sprintf("list:l:%s:a", sid),
+			}})
+		}
+		if len(res.FailedSources) > 0 {
+			rows = append(rows, []models.InlineKeyboardButton{{
+				Text:         "Повторить поиск",
+				CallbackData: fmt.Sprintf("retry:%s", sid),
+			}})
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+	}
 
 	num := 0
 	for _, io := range offers {
@@ -625,13 +1142,13 @@ func searchListKeyboard(res domain.SearchResult, cityFilter, langFilter string) 
 		if t := langTag(io.Offer.Language); t != "" {
 			prefix = "[" + t + "] "
 		}
-		label := fmt.Sprintf("%d. %s%s", num, prefix, truncate(io.Offer.Title, 28))
+		label := fmt.Sprintf("%d. %s%s", num, prefix, truncateUTF16(io.Offer.Title, 28))
 		if io.Offer.PriceBYN != "" {
 			label += " · " + io.Offer.PriceBYN + " BYN"
 		}
 		rows = append(rows, []models.InlineKeyboardButton{{
 			Text:         label,
-			CallbackData: fmt.Sprintf("pick:o:%d", io.Index),
+			CallbackData: fmt.Sprintf("pick:o:%s:%d", sid, io.Index),
 		}})
 	}
 
@@ -642,58 +1159,96 @@ func searchListKeyboard(res domain.SearchResult, cityFilter, langFilter string) 
 		}
 		shownDig++
 		num++
-		label := fmt.Sprintf("%d. [PDF/Текст] %s", num, truncate(id.Book.Title, 28))
+		label := fmt.Sprintf("%d. [PDF/Текст] %s", num, truncateUTF16(id.Book.Title, 28))
 		rows = append(rows, []models.InlineKeyboardButton{{
 			Text:         label,
-			CallbackData: fmt.Sprintf("pick:d:%d", id.Index),
+			CallbackData: fmt.Sprintf("pick:d:%s:%d", sid, id.Index),
 		}})
 	}
 
 	var filterRow []models.InlineKeyboardButton
 	if langFilter == domain.LangEN {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Все языки", CallbackData: "lang:" + domain.LangAll})
+		filterRow = append(filterRow, models.InlineKeyboardButton{
+			Text:         "Все языки",
+			CallbackData: fmt.Sprintf("list:l:%s:a", sid),
+		})
 	} else {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Только оригинал (EN)", CallbackData: "lang:" + domain.LangEN})
+		filterRow = append(filterRow, models.InlineKeyboardButton{
+			Text:         "Только оригинал (EN)",
+			CallbackData: fmt.Sprintf("list:l:%s:e", sid),
+		})
 	}
 	if cityFilter == domain.CityMinsk {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Вся Беларусь", CallbackData: "city:" + domain.CityBelarus})
+		filterRow = append(filterRow, models.InlineKeyboardButton{
+			Text:         "Вся Беларусь",
+			CallbackData: fmt.Sprintf("list:c:%s:b", sid),
+		})
 	} else {
-		filterRow = append(filterRow, models.InlineKeyboardButton{Text: "Только Минск", CallbackData: "city:" + domain.CityMinsk})
+		filterRow = append(filterRow, models.InlineKeyboardButton{
+			Text:         "Только Минск",
+			CallbackData: fmt.Sprintf("list:c:%s:m", sid),
+		})
 	}
 	rows = append(rows, filterRow)
+
+	if len(res.FailedSources) > 0 {
+		rows = append(rows, []models.InlineKeyboardButton{{
+			Text:         "Повторить поиск",
+			CallbackData: fmt.Sprintf("retry:%s", sid),
+		}})
+	}
 
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-func offerDetailKeyboard(offerIdx int, cityFilter string) *models.InlineKeyboardMarkup {
+func offerDetailKeyboard(sid string, offerIdx int, cityFilter string, includeHeader, showBack bool, photoMsgID int) *models.InlineKeyboardMarkup {
+	hdrFlag := "0"
+	if includeHeader {
+		hdrFlag = "1"
+	}
+	backFlag := "0"
+	if showBack {
+		backFlag = "1"
+	}
+
+	var topRow []models.InlineKeyboardButton
+	if showBack {
+		topRow = append(topRow, models.InlineKeyboardButton{
+			Text:         "Назад к списку",
+			CallbackData: fmt.Sprintf("list:b:%s:%d", sid, photoMsgID),
+		})
+	}
+	topRow = append(topRow, models.InlineKeyboardButton{
+		Text:         "В избранное",
+		CallbackData: fmt.Sprintf("fav:o:%s:%d", sid, offerIdx),
+	})
+
 	var cityBtn models.InlineKeyboardButton
 	if cityFilter == domain.CityMinsk {
 		cityBtn = models.InlineKeyboardButton{
 			Text:         "Показать всю Беларусь",
-			CallbackData: fmt.Sprintf("pick:city:%s:%d", domain.CityBelarus, offerIdx),
+			CallbackData: fmt.Sprintf("pick:c:%s:b:%d:%s:%s:%d", sid, offerIdx, hdrFlag, backFlag, photoMsgID),
 		}
 	} else {
 		cityBtn = models.InlineKeyboardButton{
 			Text:         "Только Минск",
-			CallbackData: fmt.Sprintf("pick:city:%s:%d", domain.CityMinsk, offerIdx),
+			CallbackData: fmt.Sprintf("pick:c:%s:m:%d:%s:%s:%d", sid, offerIdx, hdrFlag, backFlag, photoMsgID),
 		}
 	}
+
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{
-			{
-				{Text: "Назад к списку", CallbackData: "list:back"},
-				{Text: "В избранное", CallbackData: fmt.Sprintf("fav:o:%d", offerIdx)},
-			},
+			topRow,
 			{cityBtn},
 		},
 	}
 }
 
-func digitalDetailKeyboard(digIdx int) *models.InlineKeyboardMarkup {
+func digitalDetailKeyboard(sid string, digIdx int) *models.InlineKeyboardMarkup {
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "Назад к списку", CallbackData: "list:back"},
-			{Text: "В избранное", CallbackData: fmt.Sprintf("fav:d:%d", digIdx)},
+			{Text: "Назад к списку", CallbackData: fmt.Sprintf("list:b:%s:0", sid)},
+			{Text: "В избранное", CallbackData: fmt.Sprintf("fav:d:%s:%d", sid, digIdx)},
 		}},
 	}
 }
@@ -701,14 +1256,14 @@ func digitalDetailKeyboard(digIdx int) *models.InlineKeyboardMarkup {
 func startKeyboard(city, lang string) *models.InlineKeyboardMarkup {
 	var langBtn, cityBtn models.InlineKeyboardButton
 	if lang == domain.LangEN {
-		langBtn = models.InlineKeyboardButton{Text: "Язык: только EN (переключить)", CallbackData: "lang:" + domain.LangAll}
+		langBtn = models.InlineKeyboardButton{Text: "Язык: только EN (переключить)", CallbackData: "set:l:s:a"}
 	} else {
-		langBtn = models.InlineKeyboardButton{Text: "Язык: все (вкл. EN)", CallbackData: "lang:" + domain.LangEN}
+		langBtn = models.InlineKeyboardButton{Text: "Язык: все (вкл. EN)", CallbackData: "set:l:s:e"}
 	}
 	if city == domain.CityBelarus {
-		cityBtn = models.InlineKeyboardButton{Text: "Регион: вся Беларусь", CallbackData: "city:" + domain.CityMinsk}
+		cityBtn = models.InlineKeyboardButton{Text: "Регион: вся Беларусь", CallbackData: "set:c:s:m"}
 	} else {
-		cityBtn = models.InlineKeyboardButton{Text: "Регион: Минск", CallbackData: "city:" + domain.CityBelarus}
+		cityBtn = models.InlineKeyboardButton{Text: "Регион: Минск", CallbackData: "set:c:s:b"}
 	}
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{
@@ -722,20 +1277,117 @@ func startKeyboard(city, lang string) *models.InlineKeyboardMarkup {
 	}
 }
 
-func cityKeyboard() *models.InlineKeyboardMarkup {
+func cityKeyboard(activeCity string) *models.InlineKeyboardMarkup {
+	minskLabel := "Минск"
+	byLabel := "Вся Беларусь"
+	if activeCity == domain.CityBelarus {
+		byLabel = "✓ " + byLabel
+	} else {
+		minskLabel = "✓ " + minskLabel
+	}
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "Минск", CallbackData: "city:" + domain.CityMinsk},
-			{Text: "Вся Беларусь", CallbackData: "city:" + domain.CityBelarus},
+			{Text: minskLabel, CallbackData: "set:c:c:m"},
+			{Text: byLabel, CallbackData: "set:c:c:b"},
 		}},
 	}
 }
 
-func langKeyboard() *models.InlineKeyboardMarkup {
+func langKeyboard(activeLang string) *models.InlineKeyboardMarkup {
+	allLabel := "Все языки"
+	enLabel := "Только оригинал (EN)"
+	if activeLang == domain.LangEN {
+		enLabel = "✓ " + enLabel
+	} else {
+		allLabel = "✓ " + allLabel
+	}
 	return &models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "Все языки", CallbackData: "lang:" + domain.LangAll},
-			{Text: "Только оригинал (EN)", CallbackData: "lang:" + domain.LangEN},
+			{Text: allLabel, CallbackData: "set:l:l:a"},
+			{Text: enLabel, CallbackData: "set:l:l:e"},
 		}},
 	}
+}
+
+func favoritesKeyboard(shown []domain.FavoriteBook) *models.InlineKeyboardMarkup {
+	if len(shown) == 0 {
+		return nil
+	}
+	var rows [][]models.InlineKeyboardButton
+	var row []models.InlineKeyboardButton
+	for i, f := range shown {
+		row = append(row, models.InlineKeyboardButton{
+			Text:         fmt.Sprintf("Удалить #%d", i+1),
+			CallbackData: fmt.Sprintf("fav:del:%d", f.ID),
+		})
+		if len(row) == 3 {
+			rows = append(rows, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		rows = append(rows, row)
+	}
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func expiredKeyboard(query string) *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{{
+			{
+				Text:         fmt.Sprintf("Повторить поиск «%s»", truncateUTF16(query, 24)),
+				CallbackData: buildRetryQueryCallback(query),
+			},
+		}},
+	}
+}
+
+func buildRetryQueryCallback(query string) string {
+	const prefix = "retryq:"
+	var b strings.Builder
+	b.WriteString(prefix)
+	for _, r := range query {
+		rLen := utf8.RuneLen(r)
+		if rLen < 0 {
+			continue
+		}
+		if b.Len()+rLen > maxCallbackDataBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func optionalMarkup(kb *models.InlineKeyboardMarkup) models.ReplyMarkup {
+	if kb == nil || len(kb.InlineKeyboard) == 0 {
+		return nil
+	}
+	return kb
+}
+
+func parseSIDIndex(rest string) (string, int, bool) {
+	parts := strings.Split(rest, ":")
+	if len(parts) != 2 || parts[0] == "" {
+		return "", 0, false
+	}
+	idx, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return "", 0, false
+	}
+	return parts[0], idx, true
+}
+
+func decodeCityCode(raw string) string {
+	if raw == "b" || raw == domain.CityBelarus {
+		return domain.CityBelarus
+	}
+	return domain.CityMinsk
+}
+
+func decodeLangCode(raw string) string {
+	if raw == "e" || raw == domain.LangEN {
+		return domain.LangEN
+	}
+	return domain.LangAll
 }

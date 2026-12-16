@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 
 	"github.com/IvanNas-cmd/bookfinder-by/internal/domain"
 )
@@ -72,8 +73,16 @@ func FilterResultByLang(res domain.SearchResult, langFilter string) ([]IndexedOf
 }
 
 func isEnglishDigital(rawLang string) bool {
-	low := strings.ToLower(rawLang)
-	return strings.Contains(low, "en")
+	tokens := strings.FieldsFunc(strings.ToLower(rawLang), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "en", "eng", "english":
+			return true
+		}
+	}
+	return false
 }
 
 // FormatSearchList renders Step 1: a clean, scannable numbered list without emoji clutter.
@@ -90,11 +99,20 @@ func FormatSearchList(res domain.SearchResult, cityFilter, langFilter string) st
 	offers, digitals := FilterResultByLang(res, langFilter)
 	if len(offers) == 0 && len(digitals) == 0 {
 		if langFilter == domain.LangEN && (len(res.Offers) > 0 || len(res.Digital) > 0) {
-			b.WriteString("Книг <b>строго в оригинале (EN)</b> по этому запросу не нашлось.\n")
-			b.WriteString("Переключи на «Все языки» кнопкой ниже — в выдаче есть переводы или билингвы.")
+			totalOther := len(res.Offers) + len(res.Digital)
+			fmt.Fprintf(&b, "Книг <b>строго в оригинале (EN)</b> по этому запросу не нашлось.\nНа других языках найдено: <b>%d</b> — переключи на «Все языки» кнопкой ниже.", totalOther)
+		} else if len(res.FailedSources) > 0 {
+			b.WriteString("По этому запросу ничего не нашлось, но часть источников не ответила.\nПопробуй повторить поиск кнопкой ниже или уточнить название/автора.")
 		} else {
 			b.WriteString("Точных совпадений по этому названию не нашлось.\n")
 			b.WriteString("Попробуй указать одно ключевое слово из названия или фамилию автора, например: <code>Идиот</code> или <code>Harry Potter</code>.")
+			if langFilter == domain.LangEN {
+				b.WriteString("\nСейчас включён фильтр «Только оригиналы (EN)» — его можно сбросить кнопкой ниже.")
+			}
+		}
+		if warn := formatFailedSourcesWarning(res.FailedSources); warn != "" {
+			b.WriteString("\n\n")
+			b.WriteString(warn)
 		}
 		return b.String()
 	}
@@ -112,13 +130,13 @@ func FormatSearchList(res domain.SearchResult, cityFilter, langFilter string) st
 		num++
 		o := io.Offer
 		tag := langTag(o.Language)
-		titleLine := html.EscapeString(truncate(o.Title, 58))
+		titleLine := html.EscapeString(truncateUTF16(o.Title, 58))
 		if tag != "" {
 			titleLine = fmt.Sprintf("<code>%s</code> %s", tag, titleLine)
 		}
 		authorPart := ""
 		if o.Author != "" {
-			authorPart = " — " + html.EscapeString(truncate(o.Author, 28))
+			authorPart = " — " + html.EscapeString(truncateUTF16(o.Author, 28))
 		}
 		pricePart := ""
 		if o.PriceBYN != "" {
@@ -129,6 +147,9 @@ func FormatSearchList(res domain.SearchResult, cityFilter, langFilter string) st
 			num, titleLine, authorPart, pricePart,
 			html.EscapeString(SourceLabel(o.Source)), stockPart,
 		)
+	}
+	if len(offers) > 6 {
+		fmt.Fprintf(&b, "<i>Показаны 6 из %d изданий</i>\n", len(offers))
 	}
 
 	if len(digitals) > 0 {
@@ -146,30 +167,62 @@ func FormatSearchList(res domain.SearchResult, cityFilter, langFilter string) st
 			d := id.Book
 			authorPart := ""
 			if d.Author != "" {
-				authorPart = " — " + html.EscapeString(truncate(d.Author, 26))
+				authorPart = " — " + html.EscapeString(truncateUTF16(d.Author, 26))
 			}
 			fmt.Fprintf(&b, "<b>%d.</b> %s%s\n    <i>%s</i>\n",
-				num, html.EscapeString(truncate(d.Title, 56)), authorPart,
+				num, html.EscapeString(truncateUTF16(d.Title, 56)), authorPart,
 				html.EscapeString(DigitalSourceLabel(d.Source)),
 			)
 		}
 	}
 
-	if len(res.FailedSources) > 0 {
-		fmt.Fprintf(&b, "\n<i>Не ответили вовремя: %s</i>", html.EscapeString(strings.Join(res.FailedSources, ", ")))
+	if warn := formatFailedSourcesWarning(res.FailedSources); warn != "" {
+		b.WriteString("\n")
+		b.WriteString(warn)
 	}
 	return b.String()
 }
 
-// FormatOfferCaption builds the caption for an offer's cover photo (fits Telegram's 1024 rune limit).
+// FormatOfferCaption builds the caption for an offer's cover photo (fits Telegram's 1024 UTF-16 & rune limit).
 func FormatOfferCaption(o domain.BookOffer) string {
+	const limit = 1024
+	titleLimit := 110
+	authorLimit := 60
+	descLimit := 640
+
+	for {
+		out := buildOfferCaption(o, titleLimit, authorLimit, descLimit)
+		visLen := visibleUTF16Len(out)
+		runeLen := len([]rune(out))
+		if visLen <= limit && runeLen <= limit {
+			return out
+		}
+		over := max(visLen, runeLen) - limit
+		if descLimit > 0 {
+			step := max(32, over+16)
+			descLimit = max(0, descLimit-step)
+			continue
+		}
+		if authorLimit > 20 {
+			authorLimit = max(20, authorLimit-20)
+			continue
+		}
+		if titleLimit > 20 {
+			titleLimit = max(20, titleLimit-20)
+			continue
+		}
+		return out
+	}
+}
+
+func buildOfferCaption(o domain.BookOffer, titleLimit, authorLimit, descLimit int) string {
 	var b strings.Builder
 	if tag := langTag(o.Language); tag != "" {
 		fmt.Fprintf(&b, "<code>%s</code> ", tag)
 	}
-	fmt.Fprintf(&b, "<b>%s</b>", html.EscapeString(truncate(o.Title, 110)))
+	fmt.Fprintf(&b, "<b>%s</b>", html.EscapeString(truncateUTF16(o.Title, titleLimit)))
 	if o.Author != "" {
-		fmt.Fprintf(&b, "\n%s", html.EscapeString(truncate(o.Author, 60)))
+		fmt.Fprintf(&b, "\n%s", html.EscapeString(truncateUTF16(o.Author, authorLimit)))
 	}
 	meta := []string{SourceLabel(o.Source)}
 	if lbl := langTextLabel(o.Language); lbl != "" {
@@ -180,34 +233,47 @@ func FormatOfferCaption(o domain.BookOffer) string {
 	}
 	fmt.Fprintf(&b, "\n<b>%s</b>", html.EscapeString(strings.Join(meta, " · ")))
 
-	if o.Description != "" {
-		fmt.Fprintf(&b, "\n\n<b>Аннотация</b>\n%s", html.EscapeString(truncate(o.Description, 640)))
+	if o.Description != "" && descLimit > 0 {
+		fmt.Fprintf(&b, "\n\n<b>Аннотация</b>\n%s", html.EscapeString(truncateUTF16(o.Description, descLimit)))
 	}
 	return b.String()
 }
 
 // FormatOfferDetail renders Step 2: stores, addresses, and matching free digital editions for ONE selected offer.
-func FormatOfferDetail(o domain.BookOffer, cityFilter string, digitals []domain.DigitalBook, includeHeader bool) string {
+func FormatOfferDetail(o domain.BookOffer, cityFilter string, digitals []domain.DigitalBook, includeHeader bool, failedSources ...string) string {
+	const maxVisible = 4096
+	descLimit := 500
+	for {
+		out := buildOfferDetail(o, cityFilter, digitals, includeHeader, descLimit, failedSources...)
+		if visibleUTF16Len(out) <= maxVisible || !includeHeader || descLimit <= 0 {
+			return out
+		}
+		over := visibleUTF16Len(out) - maxVisible
+		descLimit = max(0, descLimit-max(32, over+16))
+	}
+}
+
+func buildOfferDetail(o domain.BookOffer, cityFilter string, digitals []domain.DigitalBook, includeHeader bool, descLimit int, failedSources ...string) string {
 	var b strings.Builder
 	if includeHeader {
 		if tag := langTag(o.Language); tag != "" {
 			fmt.Fprintf(&b, "<code>%s</code> ", tag)
 		}
-		fmt.Fprintf(&b, "<b>%s</b>\n", html.EscapeString(truncate(o.Title, 110)))
+		fmt.Fprintf(&b, "<b>%s</b>\n", html.EscapeString(truncateUTF16(o.Title, 110)))
 		if o.Author != "" {
-			fmt.Fprintf(&b, "%s\n", html.EscapeString(truncate(o.Author, 60)))
+			fmt.Fprintf(&b, "%s\n", html.EscapeString(truncateUTF16(o.Author, 60)))
 		}
-		meta := []string{SourceLabel(o.Source)}
+		meta := []string{html.EscapeString(SourceLabel(o.Source))}
 		if lbl := langTextLabel(o.Language); lbl != "" {
-			meta = append(meta, lbl)
+			meta = append(meta, html.EscapeString(lbl))
 		}
 		if o.PriceBYN != "" {
 			meta = append(meta, "<b>"+html.EscapeString(o.PriceBYN)+" BYN</b>")
 		}
 		b.WriteString(strings.Join(meta, " · "))
 		b.WriteString("\n")
-		if o.Description != "" {
-			fmt.Fprintf(&b, "\n<b>Аннотация</b>\n%s\n", html.EscapeString(truncate(o.Description, 500)))
+		if o.Description != "" && descLimit > 0 {
+			fmt.Fprintf(&b, "\n<b>Аннотация</b>\n%s\n", html.EscapeString(truncateUTF16(o.Description, descLimit)))
 		}
 		b.WriteString("\n")
 	}
@@ -227,14 +293,23 @@ func FormatOfferDetail(o domain.BookOffer, cityFilter string, digitals []domain.
 				fmt.Fprintf(&b, "<i>и ещё %d маг.</i>\n", len(matchedStores)-maxStores)
 				break
 			}
-			mapURL := "https://yandex.by/maps/?text=" + url.QueryEscape(st.Address)
+			mapQuery := st.Address
+			if st.City != "" && st.City != "Беларусь" {
+				lowAddr := strings.ToLower(st.Address)
+				lowCity := strings.ToLower(st.City)
+				hasCity := strings.Contains(lowAddr, lowCity) || (st.City == "Минск" && strings.Contains(lowAddr, "мінск"))
+				if !hasCity {
+					mapQuery = st.City + ", " + st.Address
+				}
+			}
+			mapURL := "https://yandex.by/maps/?text=" + url.QueryEscape(mapQuery)
 			avail := ""
 			if st.Availability != "" {
-				avail = " (" + html.EscapeString(st.Availability) + ")"
+				avail = " (" + html.EscapeString(truncateUTF16(st.Availability, 40)) + ")"
 			}
 			fmt.Fprintf(&b, "— <a href=\"%s\">%s</a>%s\n",
 				html.EscapeString(mapURL),
-				html.EscapeString(truncate(st.Address, 85)),
+				html.EscapeString(truncateUTF16(st.Address, 85)),
 				avail,
 			)
 		}
@@ -254,15 +329,19 @@ func FormatOfferDetail(o domain.BookOffer, cityFilter string, digitals []domain.
 		}
 	}
 
+	if warn := formatFailedSourcesWarning(failedSources); warn != "" {
+		b.WriteString("\n")
+		b.WriteString(warn)
+	}
 	return b.String()
 }
 
 // FormatDigitalDetail renders Step 2 when a user clicks a free digital edition.
 func FormatDigitalDetail(d domain.DigitalBook) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "<b>%s</b>\n", html.EscapeString(truncate(d.Title, 110)))
+	fmt.Fprintf(&b, "<b>%s</b>\n", html.EscapeString(truncateUTF16(d.Title, 110)))
 	if d.Author != "" {
-		fmt.Fprintf(&b, "%s\n", html.EscapeString(truncate(d.Author, 70)))
+		fmt.Fprintf(&b, "%s\n", html.EscapeString(truncateUTF16(d.Author, 70)))
 	}
 	fmt.Fprintf(&b, "<i>%s</i>\n\n", html.EscapeString(DigitalSourceLabel(d.Source)))
 
@@ -282,6 +361,39 @@ func FormatDigitalDetail(d domain.DigitalBook) string {
 	}
 	b.WriteString("<i>Открытый легальный источник: книги в общественном достоянии и свободные издания.</i>")
 	return b.String()
+}
+
+// FormatFavoritesList renders saved favorites within Telegram's 4096 UTF-16 & rune limits
+// and returns the slice of favorites actually included in the message.
+func FormatFavoritesList(favs []domain.FavoriteBook) (string, []domain.FavoriteBook) {
+	const header = "<b>Избранные книги:</b>\n\n"
+	const maxLimit = 4096
+	const footerReserve = 64
+
+	var b strings.Builder
+	b.WriteString(header)
+	shown := make([]domain.FavoriteBook, 0, len(favs))
+	for i, f := range favs {
+		line := fmt.Sprintf("%d. <a href=\"%s\">%s</a>\n",
+			i+1,
+			html.EscapeString(f.URL),
+			html.EscapeString(truncateUTF16(f.Title, 75)),
+		)
+		candidate := b.String() + line
+		reserve := 0
+		if i < len(favs)-1 {
+			reserve = footerReserve
+		}
+		if visibleUTF16Len(candidate)+reserve > maxLimit || len([]rune(candidate))+reserve > maxLimit {
+			break
+		}
+		b.WriteString(line)
+		shown = append(shown, f)
+	}
+	if len(shown) < len(favs) {
+		fmt.Fprintf(&b, "\n<i>Показаны первые %d из %d.</i>", len(shown), len(favs))
+	}
+	return b.String(), shown
 }
 
 // FormatSearchResult keeps backward compatibility for Telegram Inline Mode and unit checks.
@@ -344,21 +456,67 @@ func offerStockSummary(o domain.BookOffer, cityFilter string) string {
 	if lang != "" {
 		prefix = " · " + lang
 	}
-	if cityFilter == domain.CityMinsk {
-		if n := o.MinskStoresCount(); n > 0 {
-			return fmt.Sprintf("%s · Минск (%d маг.)", prefix, n)
-		}
-	}
 	inStock := 0
 	for _, st := range o.Stores {
 		if st.InStock {
 			inStock++
 		}
 	}
+	if cityFilter == domain.CityMinsk {
+		if n := o.MinskStoresCount(); n > 0 {
+			return fmt.Sprintf("%s · Минск (%d маг.)", prefix, n)
+		}
+		if inStock > 0 {
+			return fmt.Sprintf("%s · нет в Минске (РБ: %d)", prefix, inStock)
+		}
+		return prefix
+	}
 	if inStock > 0 {
 		return fmt.Sprintf("%s · в наличии (%d)", prefix, inStock)
 	}
 	return prefix
+}
+
+// ProviderLabel returns a human-readable Russian name for any store or digital provider ID.
+func ProviderLabel(src string) string {
+	switch src {
+	case "belkniga", "bukvaeshka", "officeton", "chitatel":
+		return SourceLabel(src)
+	case "wikisource", "wikisource.ru":
+		return "Викитека"
+	case "archive.org":
+		return "Internet Archive"
+	case "openlibrary":
+		return "Open Library"
+	case "gutendex":
+		return "Project Gutenberg"
+	default:
+		return src
+	}
+}
+
+func formatFailedSourcesWarning(failed []string) string {
+	if len(failed) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(failed))
+	labels := make([]string, 0, len(failed))
+	for _, src := range failed {
+		lbl := strings.TrimSpace(ProviderLabel(src))
+		if lbl == "" {
+			continue
+		}
+		if _, dup := seen[lbl]; dup {
+			continue
+		}
+		seen[lbl] = struct{}{}
+		labels = append(labels, lbl)
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("<i>Не удалось получить данные: %s — результаты могут быть неполными.</i>",
+		html.EscapeString(strings.Join(labels, ", ")))
 }
 
 // SourceLabel returns a readable Russian display name for a bookstore provider.
@@ -437,4 +595,63 @@ func truncate(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes-1]) + "…"
+}
+
+func utf16Len(s string) int {
+	total := 0
+	for _, r := range s {
+		n := utf16.RuneLen(r)
+		if n < 0 {
+			n = 1
+		}
+		total += n
+	}
+	return total
+}
+
+func truncateUTF16(s string, maxUnits int) string {
+	if maxUnits <= 0 {
+		return ""
+	}
+	if utf16Len(s) <= maxUnits {
+		return s
+	}
+	if maxUnits == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	units := 0
+	for _, r := range s {
+		n := utf16.RuneLen(r)
+		if n < 0 {
+			n = 1
+		}
+		if units+n > maxUnits-1 {
+			break
+		}
+		b.WriteRune(r)
+		units += n
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+func visibleUTF16Len(htmlText string) int {
+	var plain strings.Builder
+	plain.Grow(len(htmlText))
+	inTag := false
+	for _, r := range htmlText {
+		if r == '<' {
+			inTag = true
+			continue
+		}
+		if r == '>' {
+			inTag = false
+			continue
+		}
+		if !inTag {
+			plain.WriteRune(r)
+		}
+	}
+	return utf16Len(html.UnescapeString(plain.String()))
 }

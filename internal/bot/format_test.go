@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -145,5 +146,161 @@ func TestFormatOfferDetail_NoMinskStoresShowsHint(t *testing.T) {
 	msg := FormatOfferDetail(offer, domain.CityMinsk, nil, true)
 	if !strings.Contains(msg, "В Минске сейчас нет в наличии") {
 		t.Fatalf("expected regional fallback hint, got: %s", msg)
+	}
+}
+
+func TestIsEnglishDigital(t *testing.T) {
+	trueCases := []string{"en", "eng", "english", "en, ru", "en-US", "ENG"}
+	for _, lang := range trueCases {
+		if !isEnglishDigital(lang) {
+			t.Fatalf("expected isEnglishDigital(%q) = true", lang)
+		}
+	}
+	falseCases := []string{"french", "armenian", "slovene", "ru", "rus", ""}
+	for _, lang := range falseCases {
+		if isEnglishDigital(lang) {
+			t.Fatalf("expected isEnglishDigital(%q) = false", lang)
+		}
+	}
+}
+
+func TestFormatOfferCaption_LimitsWithEntitiesAndEmoji(t *testing.T) {
+	offer := domain.BookOffer{
+		Source:      "officeton",
+		Language:    domain.LangEN,
+		PriceBYN:    "49.90",
+		Title:       strings.Repeat(`"A&B<C>📘"`, 20),
+		Author:      strings.Repeat(`"Auth&Or<1>✍️"`, 10),
+		Description: strings.Repeat(`Long "quoted" & <tagged> text 📙 `, 60),
+	}
+
+	caption := FormatOfferCaption(offer)
+	if vLen := visibleUTF16Len(caption); vLen > 1024 {
+		t.Fatalf("caption visible UTF-16 length exceeds 1024: %d", vLen)
+	}
+	if rLen := len([]rune(caption)); rLen > 1024 {
+		t.Fatalf("caption raw rune length exceeds 1024: %d", rLen)
+	}
+	if strings.Count(caption, "<b>") != strings.Count(caption, "</b>") {
+		t.Fatalf("unbalanced <b> tags in caption: %s", caption)
+	}
+	if strings.Count(caption, "<code>") != strings.Count(caption, "</code>") {
+		t.Fatalf("unbalanced <code> tags in caption: %s", caption)
+	}
+}
+
+func TestFormatOfferDetail_EscapingMapsAvailabilityAndPartialFailure(t *testing.T) {
+	offer := domain.BookOffer{
+		Source:      `custom<shop>&"1"`,
+		Title:       "1984",
+		Author:      "George Orwell",
+		Language:    domain.LangEN,
+		PriceBYN:    "31.20",
+		URL:         "https://example.com/1984",
+		Description: strings.Repeat("Очень длинная аннотация для проверки лимита 4096 символов. ", 90),
+		Stores: []domain.StoreStock{{
+			City:         "Минск",
+			Address:      "ул. Немига, 5",
+			Availability: strings.Repeat("В наличии в магазине ", 6),
+			InStock:      true,
+		}},
+	}
+
+	out := FormatOfferDetail(offer, domain.CityMinsk, nil, true, "chitatel", "belkniga", "wikisource", "openlibrary")
+	if vLen := visibleUTF16Len(out); vLen > 4096 {
+		t.Fatalf("detail visible UTF-16 length exceeds 4096: %d", vLen)
+	}
+	if strings.Contains(out, `<shop>`) {
+		t.Fatalf("expected unescaped source tag escaped, got:\n%s", out)
+	}
+	if !strings.Contains(out, "custom&lt;shop&gt;&amp;&#34;1&#34;") {
+		t.Fatalf("expected escaped source label, got:\n%s", out)
+	}
+	// Yandex Maps link should include city when street address lacks city name.
+	if !strings.Contains(out, "yandex.by/maps/?text=%D0%9C%D0%B8%D0%BD%D1%81%D0%BA") {
+		t.Fatalf("expected city prepended in Yandex Maps link, got:\n%s", out)
+	}
+	// Availability should be truncated cleanly.
+	if !strings.Contains(out, "…)") {
+		t.Fatalf("expected truncated availability with ellipsis, got:\n%s", out)
+	}
+	for _, lbl := range []string{"Читатель.by", "Белкнига", "Викитека", "Open Library"} {
+		if !strings.Contains(out, lbl) {
+			t.Fatalf("expected Russian provider label %q in partial failure warning, got:\n%s", lbl, out)
+		}
+	}
+}
+
+func TestFormatSearchList_EmptyPartialFailureAndMinskSummary(t *testing.T) {
+	// 1. Empty results with failed sources still shows Russian warning.
+	emptyRes := domain.SearchResult{
+		Query:         "Редкая книга",
+		FailedSources: []string{"chitatel", "belkniga"},
+	}
+	emptyMsg := FormatSearchList(emptyRes, domain.CityMinsk, domain.LangAll)
+	if !strings.Contains(emptyMsg, "Читатель.by") || !strings.Contains(emptyMsg, "Белкнига") || !strings.Contains(emptyMsg, "неполными") {
+		t.Fatalf("expected partial failure warning on empty result, got:\n%s", emptyMsg)
+	}
+
+	// 2. EN filter empty with non-EN hits shows exact other-language count.
+	ruOnlyRes := domain.SearchResult{
+		Query: "Мастер и Маргарита",
+		Offers: []domain.BookOffer{
+			{Source: "belkniga", Title: "Мастер и Маргарита", Language: domain.LangRU, Stores: []domain.StoreStock{{City: "Брест", InStock: true}}},
+		},
+		Digital: []domain.DigitalBook{
+			{Source: "wikisource.ru", Title: "Мастер и Маргарита", Language: "ru"},
+		},
+	}
+	enEmpty := FormatSearchList(ruOnlyRes, domain.CityMinsk, domain.LangEN)
+	if !strings.Contains(enEmpty, "На других языках найдено: <b>2</b>") {
+		t.Fatalf("expected count of other-language editions, got:\n%s", enEmpty)
+	}
+
+	// 3. Minsk mode with 0 Minsk stores but regional stock says "нет в Минске (РБ: N)" and shows "Показаны 6 из N".
+	var manyOffers []domain.BookOffer
+	for i := 0; i < 8; i++ {
+		manyOffers = append(manyOffers, domain.BookOffer{
+			Source:   "belkniga",
+			Title:    fmt.Sprintf("Издание %d", i+1),
+			Language: domain.LangRU,
+			Stores: []domain.StoreStock{
+				{City: "Брест", Address: "г. Брест", InStock: true},
+				{City: "Гродно", Address: "г. Гродно", InStock: true},
+			},
+		})
+	}
+	manyMsg := FormatSearchList(domain.SearchResult{Query: "Книга", Offers: manyOffers}, domain.CityMinsk, domain.LangAll)
+	if !strings.Contains(manyMsg, "нет в Минске (РБ: 2)") {
+		t.Fatalf("expected Minsk-aware regional stock summary, got:\n%s", manyMsg)
+	}
+	if !strings.Contains(manyMsg, "Показаны 6 из 8 изданий") {
+		t.Fatalf("expected shown 6 of 8 counter, got:\n%s", manyMsg)
+	}
+}
+
+func TestFormatFavoritesList_EnforcesTelegram4096Limit(t *testing.T) {
+	favs := make([]domain.FavoriteBook, 20)
+	longURL := "https://belkniga.by/catalog/very/long/path/" + strings.Repeat("segment/", 28)
+	for i := range favs {
+		favs[i] = domain.FavoriteBook{
+			ID:    int64(i + 1),
+			Title: fmt.Sprintf("Книга %02d %s", i+1, strings.Repeat("Название ", 12)),
+			URL:   fmt.Sprintf("%s%d", longURL, i+1),
+		}
+	}
+
+	text, shown := FormatFavoritesList(favs)
+	if vLen := visibleUTF16Len(text); vLen > 4096 {
+		t.Fatalf("favorites visible UTF-16 length exceeds 4096: %d", vLen)
+	}
+	if rLen := len([]rune(text)); rLen > 4096 {
+		t.Fatalf("favorites raw rune length exceeds 4096: %d", rLen)
+	}
+	if len(shown) == 0 || len(shown) >= len(favs) {
+		t.Fatalf("expected partial truncated favorites slice, got len(shown)=%d of %d", len(shown), len(favs))
+	}
+	if !strings.Contains(text, fmt.Sprintf("Показаны первые %d из %d", len(shown), len(favs))) {
+		t.Fatalf("expected footer count in favorites output, got:\n%s", text)
 	}
 }
