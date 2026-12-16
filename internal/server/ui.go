@@ -7,6 +7,7 @@ const testConsoleHTML = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BookFinder BY — Книжный поиск по Минску и открытым библиотекам</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23154734' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -69,8 +70,9 @@ const testConsoleHTML = `<!doctype html>
 
     .brand {
       display: flex;
+      flex-wrap: wrap;
       align-items: baseline;
-      gap: 12px;
+      gap: 4px 12px;
     }
 
     .brand-title {
@@ -79,6 +81,7 @@ const testConsoleHTML = `<!doctype html>
       font-weight: 700;
       line-height: 1.05;
       letter-spacing: -0.02em;
+      white-space: nowrap;
       margin: 0;
     }
 
@@ -256,6 +259,13 @@ const testConsoleHTML = `<!doctype html>
       .catalog-grid {
         grid-template-columns: 380px 1fr;
       }
+      .results-panel {
+        position: sticky;
+        top: 20px;
+      }
+      .list-body {
+        max-height: calc(100vh - 110px);
+      }
     }
 
     .panel {
@@ -283,8 +293,10 @@ const testConsoleHTML = `<!doctype html>
     }
 
     .list-body {
-      max-height: 70vh;
+      max-height: 440px;
       overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
     }
 
     .edition-row {
@@ -361,7 +373,12 @@ const testConsoleHTML = `<!doctype html>
       color: var(--muted);
       display: flex;
       justify-content: space-between;
+      align-items: baseline;
       gap: 8px;
+    }
+
+    .row-meta > span:first-child {
+      min-width: 0;
     }
 
     .row-price {
@@ -369,6 +386,7 @@ const testConsoleHTML = `<!doctype html>
       font-weight: 500;
       color: var(--ink);
       white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .group-divider {
@@ -542,8 +560,13 @@ const testConsoleHTML = `<!doctype html>
       display: flex;
       align-items: center;
       gap: 8px;
+      min-width: 0;
       color: var(--ink);
       font-weight: 500;
+    }
+
+    .store-addr svg, .btn-link svg, .btn-secondary svg {
+      flex-shrink: 0;
     }
 
     .store-avail {
@@ -649,7 +672,7 @@ const testConsoleHTML = `<!doctype html>
     </section>
 
     <main class="catalog-grid">
-      <section class="panel" aria-label="Найденные издания">
+      <section class="panel results-panel" aria-label="Найденные издания">
         <div class="panel-head">
           <h2 class="panel-title">Найденные издания</h2>
           <span id="count-label" class="panel-title">0</span>
@@ -746,9 +769,10 @@ const testConsoleHTML = `<!doctype html>
           const lCls = o.language === 'en' ? 'tag en' : 'tag';
           const lTxt = langName[o.language] || 'Книга';
           const thumb = o.cover_url
-            ? '<img class="thumb" src="' + esc(o.cover_url) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'" />'
+            ? '<img class="thumb" src="' + esc(o.cover_url) + '" alt="" loading="lazy" onerror="this.outerHTML=\'<div class=thumb>\'+bookSVG+\'</div>\'" />'
             : '<div class="thumb">' + bookSVG + '</div>';
-          const storesCount = (o.stores && o.stores.length) ? ' · точек: ' + o.stores.length : '';
+          const storesLabel = (o.stores && o.stores.length) ? 'точек: ' + o.stores.length : '';
+          const metaLeft = [o.author, storesLabel].filter(Boolean).join(' · ');
           html += '<button type="button" class="edition-row" data-kind="o" data-idx="' + i + '">' +
             thumb +
             '<div class="row-main">' +
@@ -758,7 +782,7 @@ const testConsoleHTML = `<!doctype html>
               '</div>' +
               '<div class="row-title">' + esc(o.title) + '</div>' +
               '<div class="row-meta">' +
-                '<span>' + esc(o.author || '') + esc(storesCount) + '</span>' +
+                '<span>' + esc(metaLeft) + '</span>' +
                 (o.price_byn ? '<span class="row-price">' + esc(o.price_byn) + ' BYN</span>' : '') +
               '</div>' +
             '</div>' +
