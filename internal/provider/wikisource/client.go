@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/IvanNas-cmd/bookfinder-by/internal/domain"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/storeutil"
 )
 
 const userAgent = "BookFinderBY/1.0 (https://github.com/IvanNas-cmd/bookfinder-by; educational Go bot)"
@@ -62,14 +64,14 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 	if err != nil {
 		return nil, fmt.Errorf("wikisource search: %w", err)
 	}
-	defer resp.Body.Close()
+	defer storeutil.DrainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("wikisource status %d", resp.StatusCode)
 	}
 
 	var data apiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&data); err != nil {
 		return nil, fmt.Errorf("wikisource decode: %w", err)
 	}
 

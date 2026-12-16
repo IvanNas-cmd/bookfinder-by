@@ -13,6 +13,11 @@ import (
 	"github.com/IvanNas-cmd/bookfinder-by/internal/server"
 )
 
+const (
+	cacheOpTimeout   = 3 * time.Second
+	degradedCacheTTL = 2 * time.Minute
+)
+
 // StoreProvider searches physical Belarusian bookstores.
 type StoreProvider interface {
 	Name() string
@@ -94,7 +99,12 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 	f.searchesTotal.Add(1)
 
 	if f.cache != nil {
-		if cached, ok, err := f.cache.GetCachedSearch(ctx, query); err == nil && ok {
+		cacheCtx, cacheCancel := context.WithTimeout(ctx, cacheOpTimeout)
+		cached, ok, err := f.cache.GetCachedSearch(cacheCtx, query)
+		cacheCancel()
+		if err != nil {
+			f.logger.Warn("cache lookup failed", "query", query, "err", err)
+		} else if ok {
 			f.cacheHitsTotal.Add(1)
 			return cached, nil
 		}
@@ -105,11 +115,12 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 	defer cancel()
 
 	var (
-		mu      sync.Mutex
-		wg      sync.WaitGroup
-		offers  []domain.BookOffer
-		digital []domain.DigitalBook
-		failed  []string
+		mu            sync.Mutex
+		wg            sync.WaitGroup
+		offers        []domain.BookOffer
+		digital       []domain.DigitalBook
+		failed        []string
+		storeFailures int
 	)
 
 	for _, sp := range f.stores {
@@ -123,6 +134,7 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 				f.providerErrorsTotal.Add(1)
 				f.logger.Warn("store provider failed", "provider", p.Name(), "err", err)
 				failed = append(failed, p.Name())
+				storeFailures++
 				return
 			}
 			offers = append(offers, items...)
@@ -169,9 +181,17 @@ func (f *Finder) Search(ctx context.Context, rawQuery string) (domain.SearchResu
 		FailedSources: failed,
 	}
 
-	// Only cache when we got at least some data and not everything failed.
-	if f.cache != nil && (len(res.Offers) > 0 || len(res.Digital) > 0) {
-		if err := f.cache.PutCachedSearch(ctx, query, res, f.cacheTTL); err != nil {
+	// Only cache when we got results and did not suffer a total physical store outage.
+	allStoresFailed := len(f.stores) > 0 && storeFailures == len(f.stores) && len(res.Offers) == 0
+	if f.cache != nil && (len(res.Offers) > 0 || len(res.Digital) > 0) && !allStoresFailed {
+		ttl := f.cacheTTL
+		if len(res.FailedSources) > 0 && ttl > degradedCacheTTL {
+			ttl = degradedCacheTTL
+		}
+		putCtx, putCancel := context.WithTimeout(ctx, cacheOpTimeout)
+		err := f.cache.PutCachedSearch(putCtx, query, res, ttl)
+		putCancel()
+		if err != nil {
 			f.logger.Warn("failed to cache search result", "query", query, "err", err)
 		}
 	}

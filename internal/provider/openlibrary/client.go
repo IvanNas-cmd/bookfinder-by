@@ -4,19 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/IvanNas-cmd/bookfinder-by/internal/domain"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/storeutil"
 )
 
 // Client queries Open Library (metadata, covers, online reader) and Gutendex (Project Gutenberg EPUB/HTML).
 type Client struct {
-	openLibraryURL string
-	gutendexURL    string
-	httpClient     *http.Client
-	maxResults     int
+	openLibraryURL  string
+	gutendexURL     string
+	httpClient      *http.Client
+	maxResults      int
+	gutendexTimeout time.Duration
 }
 
 // NewClient creates a combined Open Library + Gutendex provider (both no-auth public APIs).
@@ -25,10 +30,11 @@ func NewClient(httpClient *http.Client) *Client {
 		httpClient = http.DefaultClient
 	}
 	return &Client{
-		openLibraryURL: "https://openlibrary.org",
-		gutendexURL:    "https://gutendex.com",
-		httpClient:     httpClient,
-		maxResults:     3,
+		openLibraryURL:  "https://openlibrary.org",
+		gutendexURL:     "https://gutendex.com",
+		httpClient:      httpClient,
+		maxResults:      3,
+		gutendexTimeout: 4 * time.Second,
 	}
 }
 
@@ -59,10 +65,32 @@ type gutendexResponse struct {
 	} `json:"results"`
 }
 
-// Search queries Open Library first and supplements with Gutendex when available.
+// Search queries Open Library and Gutendex concurrently, bounding slow Gutendex responses.
 func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook, error) {
-	olBooks, olErr := c.searchOpenLibrary(ctx, query)
-	gBooks, gErr := c.searchGutendex(ctx, query)
+	gTimeout := c.gutendexTimeout
+	if gTimeout <= 0 {
+		gTimeout = 4 * time.Second
+	}
+	gCtx, cancel := context.WithTimeout(ctx, gTimeout)
+	defer cancel()
+
+	var (
+		olBooks []domain.DigitalBook
+		gBooks  []domain.DigitalBook
+		olErr   error
+		gErr    error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		olBooks, olErr = c.searchOpenLibrary(ctx, query)
+	}()
+	go func() {
+		defer wg.Done()
+		gBooks, gErr = c.searchGutendex(gCtx, query)
+	}()
+	wg.Wait()
 
 	if olErr != nil && gErr != nil {
 		return nil, fmt.Errorf("openlibrary & gutendex failed: %v; %v", olErr, gErr)
@@ -78,22 +106,23 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 }
 
 func (c *Client) searchOpenLibrary(ctx context.Context, query string) ([]domain.DigitalBook, error) {
-	u := fmt.Sprintf("%s/search.json?q=%s&limit=%d", c.openLibraryURL, url.QueryEscape(query), c.maxResults)
+	u := fmt.Sprintf("%s/search.json?q=%s&limit=8", c.openLibraryURL, url.QueryEscape(query))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", storeutil.BotUserAgent)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer storeutil.DrainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("openlibrary status %d", resp.StatusCode)
 	}
 
 	var data olResponse
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&data); err != nil {
 		return nil, err
 	}
 
@@ -135,17 +164,18 @@ func (c *Client) searchGutendex(ctx context.Context, query string) ([]domain.Dig
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", storeutil.BotUserAgent)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer storeutil.DrainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("gutendex status %d", resp.StatusCode)
 	}
 
 	var data gutendexResponse
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&data); err != nil {
 		return nil, err
 	}
 

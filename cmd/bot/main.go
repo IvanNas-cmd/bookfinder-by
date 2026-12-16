@@ -18,6 +18,7 @@ import (
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/chitatel"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/officeton"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/openlibrary"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/storeutil"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/wikisource"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/server"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/service"
@@ -48,7 +49,7 @@ func main() {
 	}
 	defer store.Close()
 
-	httpClient := &http.Client{Timeout: 10 * time.Second}
+	httpClient := storeutil.NewHTTPClient(10 * time.Second)
 
 	finder := service.NewFinder(
 		[]service.StoreProvider{

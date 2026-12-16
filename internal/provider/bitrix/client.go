@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 
@@ -24,10 +25,11 @@ var (
 
 // Client scrapes Belarusian Bitrix/Aspro bookstores (belkniga.by, bukvaeshka.by).
 type Client struct {
-	name       string
-	baseURL    string
-	httpClient *http.Client
-	maxOffers  int
+	name          string
+	baseURL       string
+	httpClient    *http.Client
+	maxOffers     int
+	detailTimeout time.Duration
 }
 
 // NewClient creates a Bitrix bookstore client for the given source name and base URL.
@@ -36,10 +38,11 @@ func NewClient(name, baseURL string, httpClient *http.Client) *Client {
 		httpClient = http.DefaultClient
 	}
 	return &Client{
-		name:       name,
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: httpClient,
-		maxOffers:  4,
+		name:          name,
+		baseURL:       strings.TrimRight(baseURL, "/"),
+		httpClient:    httpClient,
+		maxOffers:     3,
+		detailTimeout: 5 * time.Second,
 	}
 }
 
@@ -86,7 +89,13 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.BookOffer, 
 				URL:      h.URL,
 				Language: domain.DetectBookLanguage(h.Title, ""),
 			}
-			details, err := c.fetchProductDetails(ctx, h.URL)
+			dTimeout := c.detailTimeout
+			if dTimeout <= 0 {
+				dTimeout = 5 * time.Second
+			}
+			dCtx, cancel := context.WithTimeout(ctx, dTimeout)
+			details, err := c.fetchProductDetails(dCtx, h.URL)
+			cancel()
 			if err == nil {
 				if offer.PriceBYN == "" && details.price != "" {
 					offer.PriceBYN = details.price
@@ -326,7 +335,7 @@ func (c *Client) postForm(ctx context.Context, targetURL string, form url.Values
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer storeutil.DrainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("unexpected status %d", resp.StatusCode)

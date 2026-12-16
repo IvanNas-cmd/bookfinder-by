@@ -4,19 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/IvanNas-cmd/bookfinder-by/internal/domain"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/storeutil"
 )
 
 // Client searches Internet Archive (archive.org) for legal PDF/EPUB/online texts.
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	maxResults int
+	baseURL     string
+	httpClient  *http.Client
+	maxResults  int
+	metaTimeout time.Duration
 }
 
 // NewClient creates an Internet Archive provider.
@@ -25,9 +29,10 @@ func NewClient(httpClient *http.Client) *Client {
 		httpClient = http.DefaultClient
 	}
 	return &Client{
-		baseURL:    "https://archive.org",
-		httpClient: httpClient,
-		maxResults: 3,
+		baseURL:     "https://archive.org",
+		httpClient:  httpClient,
+		maxResults:  3,
+		metaTimeout: 4 * time.Second,
 	}
 }
 
@@ -54,7 +59,11 @@ type metadataResponse struct {
 
 // Search queries Internet Archive for open-access books and resolves direct PDF/EPUB links.
 func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook, error) {
-	q := fmt.Sprintf(`title:(%s) AND mediatype:texts`, query)
+	sanitized := sanitizeLuceneQuery(query)
+	if sanitized == "" {
+		return nil, nil
+	}
+	q := fmt.Sprintf(`title:(%s) AND mediatype:texts`, sanitized)
 	u := fmt.Sprintf(
 		"%s/advancedsearch.php?q=%s&fl[]=identifier,title,creator,language&sort[]=downloads+desc&rows=%d&output=json",
 		c.baseURL, url.QueryEscape(q), 8,
@@ -64,18 +73,19 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", storeutil.BotUserAgent)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("archive search: %w", err)
 	}
-	defer resp.Body.Close()
+	defer storeutil.DrainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("archive search status %d", resp.StatusCode)
 	}
 
 	var sr searchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&sr); err != nil {
 		return nil, fmt.Errorf("archive decode: %w", err)
 	}
 	if len(sr.Response.Docs) == 0 {
@@ -122,7 +132,13 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 				Language:  d.lang,
 				ReaderURL: fmt.Sprintf("%s/details/%s", c.baseURL, url.PathEscape(d.id)),
 			}
-			pdfURL, epubURL := c.fetchDownloadFormats(ctx, d.id)
+			mTimeout := c.metaTimeout
+			if mTimeout <= 0 {
+				mTimeout = 4 * time.Second
+			}
+			mCtx, cancel := context.WithTimeout(ctx, mTimeout)
+			pdfURL, epubURL := c.fetchDownloadFormats(mCtx, d.id)
+			cancel()
 			b.PDFURL = pdfURL
 			b.EPUBURL = epubURL
 			books[idx] = b
@@ -131,6 +147,18 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.DigitalBook
 	wg.Wait()
 
 	return books, nil
+}
+
+func sanitizeLuceneQuery(q string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		switch r {
+		case '(', ')', '[', ']', '{', '}', '"', '\\':
+			return ' '
+		default:
+			return r
+		}
+	}, q)
+	return storeutil.CleanSpaces(cleaned)
 }
 
 func isRelevantArchiveBook(query, title, author string) bool {
@@ -153,17 +181,18 @@ func (c *Client) fetchDownloadFormats(ctx context.Context, identifier string) (p
 	if err != nil {
 		return "", ""
 	}
+	req.Header.Set("User-Agent", storeutil.BotUserAgent)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", ""
 	}
-	defer resp.Body.Close()
+	defer storeutil.DrainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return "", ""
 	}
 
 	var meta metadataResponse
-	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&meta); err != nil {
 		return "", ""
 	}
 	for _, f := range meta.Files {

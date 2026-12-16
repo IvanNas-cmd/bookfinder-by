@@ -42,10 +42,16 @@ func (s stubDigitalProvider) Search(_ context.Context, _ string) ([]domain.Digit
 }
 
 type memCache struct {
-	data map[string]domain.SearchResult
+	data     map[string]domain.SearchResult
+	lastTTL  time.Duration
+	putCount int
+	getErr   error
 }
 
 func (m *memCache) GetCachedSearch(_ context.Context, q string) (domain.SearchResult, bool, error) {
+	if m.getErr != nil {
+		return domain.SearchResult{}, false, m.getErr
+	}
 	v, ok := m.data[q]
 	if ok {
 		v.FromCache = true
@@ -53,7 +59,9 @@ func (m *memCache) GetCachedSearch(_ context.Context, q string) (domain.SearchRe
 	return v, ok, nil
 }
 
-func (m *memCache) PutCachedSearch(_ context.Context, q string, res domain.SearchResult, _ time.Duration) error {
+func (m *memCache) PutCachedSearch(_ context.Context, q string, res domain.SearchResult, ttl time.Duration) error {
+	m.putCount++
+	m.lastTTL = ttl
 	m.data[q] = res
 	return nil
 }
@@ -181,4 +189,104 @@ func TestFinder_RelevanceFilteringSortingAndMetrics(t *testing.T) {
 	if m.SearchesTotal != 1 || m.CacheMissesTotal != 1 || m.ProviderErrorsTotal != 1 {
 		t.Fatalf("unexpected metrics snapshot: %+v", m)
 	}
+}
+
+func TestFinder_CacheTTLDegradationAndOutageProtection(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("partial failure uses degraded cache TTL", func(t *testing.T) {
+		cache := &memCache{data: make(map[string]domain.SearchResult)}
+		f := NewFinder(
+			[]StoreProvider{
+				stubStoreProvider{name: "belkniga", offers: []domain.BookOffer{{Source: "belkniga", Title: "1984", URL: "https://b/1"}}},
+				stubStoreProvider{name: "chitatel", err: errors.New("timeout")},
+			},
+			nil,
+			cache,
+			time.Second,
+			30*time.Minute,
+			logger,
+		)
+
+		if _, err := f.Search(context.Background(), "1984"); err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if cache.putCount != 1 {
+			t.Fatalf("expected PutCachedSearch called once, got %d", cache.putCount)
+		}
+		if cache.lastTTL != degradedCacheTTL {
+			t.Fatalf("expected degraded TTL %v on partial failure, got %v", degradedCacheTTL, cache.lastTTL)
+		}
+	})
+
+	t.Run("full success uses full cache TTL", func(t *testing.T) {
+		cache := &memCache{data: make(map[string]domain.SearchResult)}
+		f := NewFinder(
+			[]StoreProvider{
+				stubStoreProvider{name: "belkniga", offers: []domain.BookOffer{{Source: "belkniga", Title: "1984", URL: "https://b/1"}}},
+			},
+			nil,
+			cache,
+			time.Second,
+			30*time.Minute,
+			logger,
+		)
+
+		if _, err := f.Search(context.Background(), "1984"); err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if cache.lastTTL != 30*time.Minute {
+			t.Fatalf("expected full TTL 30m, got %v", cache.lastTTL)
+		}
+	})
+
+	t.Run("all stores failed skips caching even when digital exists", func(t *testing.T) {
+		cache := &memCache{data: make(map[string]domain.SearchResult)}
+		f := NewFinder(
+			[]StoreProvider{
+				stubStoreProvider{name: "belkniga", err: errors.New("503")},
+				stubStoreProvider{name: "chitatel", err: errors.New("timeout")},
+			},
+			[]DigitalProvider{
+				stubDigitalProvider{name: "archive.org", books: []domain.DigitalBook{{Source: "archive.org", Title: "1984", ReaderURL: "https://archive.org/1"}}},
+			},
+			cache,
+			time.Second,
+			30*time.Minute,
+			logger,
+		)
+
+		res, err := f.Search(context.Background(), "1984")
+		if err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if len(res.Digital) != 1 || len(res.FailedSources) != 2 {
+			t.Fatalf("expected 1 digital book and 2 failed stores, got %+v", res)
+		}
+		if cache.putCount != 0 {
+			t.Fatalf("expected PutCachedSearch skipped when all physical stores failed, got putCount=%d", cache.putCount)
+		}
+	})
+
+	t.Run("cache lookup error falls back to live search", func(t *testing.T) {
+		cache := &memCache{data: make(map[string]domain.SearchResult), getErr: errors.New("db unavailable")}
+		f := NewFinder(
+			[]StoreProvider{
+				stubStoreProvider{name: "belkniga", offers: []domain.BookOffer{{Source: "belkniga", Title: "1984", URL: "https://b/1"}}},
+			},
+			nil,
+			cache,
+			time.Second,
+			30*time.Minute,
+			logger,
+		)
+
+		res, err := f.Search(context.Background(), "1984")
+		if err != nil {
+			t.Fatalf("expected live search fallback on cache error, got err=%v", err)
+		}
+		if len(res.Offers) != 1 || res.FromCache {
+			t.Fatalf("expected live offers on cache error, got %+v", res)
+		}
+	})
 }

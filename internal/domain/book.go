@@ -88,11 +88,24 @@ func (o BookOffer) IsOriginalEnglish() bool {
 	return o.Language == LangEN
 }
 
+func normalizeText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case 'ё':
+			return 'е'
+		case '\u2019', '\u2018', '`':
+			return '\''
+		default:
+			return r
+		}
+	}, strings.ToLower(s))
+}
+
 // DetectBookLanguage infers normalized book language ("en", "ru", "bilingual", or "")
 // from explicit metadata and title markers.
 func DetectBookLanguage(title, rawLang string) string {
-	lowTitle := strings.ToLower(title)
-	lowRaw := strings.ToLower(rawLang)
+	lowTitle := normalizeText(title)
+	lowRaw := normalizeText(rawLang)
 
 	bilingualMarkers := []string{
 		" = ", "билингв", "параллельн", "адаптир", "с переводом",
@@ -155,7 +168,7 @@ var queryStopWords = map[string]struct{}{
 
 // SignificantWords splits a query into lowercase normalized search tokens, skipping stopwords.
 func SignificantWords(s string) []string {
-	raw := strings.Fields(strings.ToLower(s))
+	raw := strings.Fields(normalizeText(s))
 	out := make([]string, 0, len(raw))
 	for _, w := range raw {
 		w = strings.Trim(w, `.,!?:;«»"'()[]\/—-`)
@@ -208,9 +221,9 @@ func ComputeMatch(query, title, author string) MatchStats {
 	if len(tokens) == 0 {
 		return MatchStats{}
 	}
-	lowTitle := strings.ToLower(title)
-	lowCombined := strings.ToLower(title + " " + author)
-	lowQuery := strings.ToLower(strings.TrimSpace(query))
+	lowTitle := normalizeText(title)
+	lowCombined := normalizeText(title + " " + author)
+	lowQuery := normalizeText(strings.TrimSpace(query))
 
 	exact := len([]rune(lowQuery)) >= 3 && strings.Contains(lowTitle, lowQuery)
 	matched := 0

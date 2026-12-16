@@ -15,6 +15,7 @@ func TestNormalizeKey(t *testing.T) {
 		want string
 	}{
 		{"  Мастер   и   Маргарита ", "мастер и маргарита"},
+		{"Фёдор  Достоевский", "федор достоевский"},
 		{"Think\tPython\n2e", "think python 2e"},
 		{"   ", ""},
 	}
@@ -97,5 +98,22 @@ func TestPostgresStore_Integration(t *testing.T) {
 	favs, err := st.ListFavorites(ctx, uid, 10)
 	if err != nil || len(favs) == 0 {
 		t.Fatalf("ListFavorites failed: favs=%+v err=%v", favs, err)
+	}
+	deleted, err := st.DeleteFavorite(ctx, uid, favs[0].ID)
+	if err != nil || !deleted {
+		t.Fatalf("DeleteFavorite expected true, got deleted=%v err=%v", deleted, err)
+	}
+	deletedAgain, err := st.DeleteFavorite(ctx, uid, favs[0].ID)
+	if err != nil || deletedAgain {
+		t.Fatalf("DeleteFavorite second time expected false, got deleted=%v err=%v", deletedAgain, err)
+	}
+	favsAfter, err := st.ListFavorites(ctx, uid, 10)
+	if err != nil {
+		t.Fatalf("ListFavorites after delete failed: %v", err)
+	}
+	for _, f := range favsAfter {
+		if f.ID == favs[0].ID {
+			t.Fatalf("deleted favorite %d still present", favs[0].ID)
+		}
 	}
 }

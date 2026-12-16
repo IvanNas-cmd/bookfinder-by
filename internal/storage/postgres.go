@@ -98,7 +98,8 @@ CREATE INDEX IF NOT EXISTS idx_favorites_user_created ON favorites (user_id, cre
 }
 
 func normalizeKey(query string) string {
-	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(query)), " "))
+	lower := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(query)), " "))
+	return strings.ReplaceAll(lower, "ё", "е")
 }
 
 func cacheKey(query string) string {
@@ -109,21 +110,16 @@ func cacheKey(query string) string {
 func (s *PostgresStore) GetCachedSearch(ctx context.Context, query string) (domain.SearchResult, bool, error) {
 	key := cacheKey(query)
 	var raw []byte
-	var expiresAt time.Time
 	err := s.pool.QueryRow(
 		ctx,
-		`SELECT payload_json, expires_at FROM search_cache WHERE query_key = $1`,
+		`SELECT payload_json FROM search_cache WHERE query_key = $1 AND expires_at > NOW()`,
 		key,
-	).Scan(&raw, &expiresAt)
+	).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.SearchResult{}, false, nil
 	}
 	if err != nil {
 		return domain.SearchResult{}, false, fmt.Errorf("query search_cache: %w", err)
-	}
-	if time.Now().After(expiresAt) {
-		_, _ = s.pool.Exec(ctx, `DELETE FROM search_cache WHERE query_key = $1`, key)
-		return domain.SearchResult{}, false, nil
 	}
 	var res domain.SearchResult
 	if err := json.Unmarshal(raw, &res); err != nil {
@@ -141,14 +137,13 @@ func (s *PostgresStore) PutCachedSearch(ctx context.Context, query string, res d
 	if err != nil {
 		return fmt.Errorf("marshal search result: %w", err)
 	}
-	expiresAt := time.Now().Add(ttl)
 	_, err = s.pool.Exec(
 		ctx,
 		`INSERT INTO search_cache (query_key, payload_json, expires_at)
-		 VALUES ($1, $2::jsonb, $3)
+		 VALUES ($1, $2::jsonb, NOW() + make_interval(secs => $3))
 		 ON CONFLICT (query_key)
 		 DO UPDATE SET payload_json = EXCLUDED.payload_json, expires_at = EXCLUDED.expires_at`,
-		key, data, expiresAt,
+		key, data, ttl.Seconds(),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert search_cache: %w", err)
@@ -260,4 +255,17 @@ func (s *PostgresStore) ListFavorites(ctx context.Context, userID int64, limit i
 		out = append(out, f)
 	}
 	return out, rows.Err()
+}
+
+// DeleteFavorite deletes one saved book belonging to userID and reports whether a row was removed.
+func (s *PostgresStore) DeleteFavorite(ctx context.Context, userID, favID int64) (bool, error) {
+	tag, err := s.pool.Exec(
+		ctx,
+		`DELETE FROM favorites WHERE id = $1 AND user_id = $2`,
+		favID, userID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("delete favorite: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
 }

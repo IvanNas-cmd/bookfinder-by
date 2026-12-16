@@ -6,7 +6,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/chitatel"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/officeton"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/openlibrary"
+	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/storeutil"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/provider/wikisource"
 	"github.com/IvanNas-cmd/bookfinder-by/internal/service"
 )
@@ -24,7 +24,7 @@ import (
 // and filtered open-access digital libraries.
 // Run with: go test -tags=integration -v ./test/...
 func TestLiveProvidersContract(t *testing.T) {
-	httpClient := &http.Client{Timeout: 12 * time.Second}
+	httpClient := storeutil.NewHTTPClient(12 * time.Second)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	finder := service.NewFinder(

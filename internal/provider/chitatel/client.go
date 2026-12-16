@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 
@@ -16,9 +17,10 @@ import (
 
 // Client searches Chitatel.by (Minsk bookstore with large English original & Russian selection).
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	maxOffers  int
+	baseURL       string
+	httpClient    *http.Client
+	maxOffers     int
+	detailTimeout time.Duration
 }
 
 // NewClient creates a Chitatel.by provider.
@@ -27,9 +29,10 @@ func NewClient(httpClient *http.Client) *Client {
 		httpClient = http.DefaultClient
 	}
 	return &Client{
-		baseURL:    "https://chitatel.by",
-		httpClient: httpClient,
-		maxOffers:  3,
+		baseURL:       "https://chitatel.by",
+		httpClient:    httpClient,
+		maxOffers:     3,
+		detailTimeout: 5 * time.Second,
 	}
 }
 
@@ -66,7 +69,14 @@ func (c *Client) Search(ctx context.Context, query string) ([]domain.BookOffer, 
 				URL:      h.URL,
 				Language: domain.DetectBookLanguage(h.Title, ""),
 			}
-			if details, err := c.fetchProductDetails(ctx, h.URL); err == nil {
+			dTimeout := c.detailTimeout
+			if dTimeout <= 0 {
+				dTimeout = 5 * time.Second
+			}
+			dCtx, cancel := context.WithTimeout(ctx, dTimeout)
+			details, err := c.fetchProductDetails(dCtx, h.URL)
+			cancel()
+			if err == nil {
 				if details.title != "" {
 					offer.Title = details.title
 				}

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestClient_SearchAndParseStores(t *testing.T) {
@@ -125,5 +126,39 @@ func TestClient_EdgeCasesGalleryPriorityAndSEOSkip(t *testing.T) {
 	cErr := NewClient("belkniga", errSrv.URL, errSrv.Client())
 	if _, err := cErr.Search(context.Background(), "Книга"); err == nil {
 		t.Fatalf("expected error on HTTP 503")
+	}
+}
+
+func TestClient_DetailTimeoutDegradesGracefully(t *testing.T) {
+	const searchHTML = `<div class="catalog_item"><div class="item-title"><a href="/catalog/1/">Идиот</a></div><span class="price_value">22.50</span></div>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/catalog/" {
+			_, _ = w.Write([]byte(searchHTML))
+			return
+		}
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(`<html><body></body></html>`))
+	}))
+	defer srv.Close()
+
+	c := NewClient("belkniga", srv.URL, srv.Client())
+	c.detailTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	offers, err := c.Search(context.Background(), "Идиот")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected Search to degrade gracefully on slow detail page, got err=%v", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("expected Search bounded well below 200ms, took %v", elapsed)
+	}
+	if len(offers) != 1 || offers[0].Title != "Идиот" || offers[0].PriceBYN != "22.50" {
+		t.Fatalf("expected offer preserved from search HTML, got %+v", offers)
 	}
 }
